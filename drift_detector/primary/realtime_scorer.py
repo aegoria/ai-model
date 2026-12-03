@@ -1,53 +1,53 @@
 """
 primary/realtime_scorer.py
 --------------------------
-Real-time, per-event anomaly scorer — the core of the primary AI model.
+real-time, per-event anomaly scorer - the core of the primary ai model.
 
-Design goals (from the project spec)
+design goals (from the project spec)
 --------------------------------------
-  • Scores each event individually as it arrives (not in batches)
-  • Continuously adapts: model updates after every N events without full retraining
-  • Returns a score in [0, 1] within milliseconds per event
-  • Works immediately at startup with zero prior data (cold-start safe)
+  • scores each event individually as it arrives (not in batches)
+  • continuously adapts: model updates after every n events without full retraining
+  • returns a score in [0, 1] within milliseconds per event
+  • works immediately at startup with zero prior data (cold-start safe)
 
-Online learning approach
+online learning approach
 ------------------------
-We use a two-layer architecture:
+we use a two-layer architecture:
 
-  Layer 1 — Sliding-Window Isolation Forest (SWIF)
-      A standard Isolation Forest retrained on a rolling buffer of the last
-      BUFFER_SIZE events. Retraining happens every UPDATE_INTERVAL events.
-      This gives stable, accurate scoring with predictable latency.
+  layer 1 - sliding-window isolation forest (swif)
+      a standard isolation forest retrained on a rolling buffer of the last
+      `BUFFER_SIZE` events. retraining happens every `UPDATE_INTERVAL` events.
+      this gives stable, accurate scoring with predictable latency.
 
-  Layer 2 — SGD One-Class SVM (online fine-tuner)
-      A stochastic gradient descent One-Class SVM that processes every single
-      event with a partial_fit call. It adapts instantly to new patterns.
-      Uses Nyström kernel approximation to handle non-linearity.
+  layer 2 - sgd one-class svm (online fine-tuner)
+      a stochastic gradient descent one-class svm that processes every single
+      event with a partial_fit call. it adapts instantly to new patterns.
+      uses nyström kernel approximation to handle non-linearity.
 
-  Final score = weighted combination of Layer 1 + Layer 2.
+  final score = weighted combination of layer 1 + layer 2.
 
-Why two layers?
-  - The IF gives stable, high-quality scores once warm.
-  - The SGD-OCSVM gives immediate adaptation when behavior shifts.
-  - Together they avoid both the cold-start brittleness of pure online
+why two layers?
+  - the if gives stable, high-quality scores once warm.
+  - the sgd-ocsvm gives immediate adaptation when behavior shifts.
+  - together they avoid both the cold-start brittleness of pure online
     methods and the staleness of pure batch methods.
 
-Cold-start behaviour
+cold-start behaviour
 --------------------
-  Events 1–49    : only Layer 2 (SGD-OCSVM) scores; IF not yet fitted
-  Events 50+     : both layers active; weights shift toward IF as buffer grows
-  Events 500+    : fully warm; IF dominates (0.7) and SGD-OCSVM fine-tunes (0.3)
+  events 1-49    : only layer 2 (sgd-ocsvm) scores; if not yet fitted
+  events 50+     : both layers active; weights shift toward if as buffer grows
+  events 500+    : fully warm; if dominates (0.7) and sgd-ocsvm fine-tunes (0.3)
 
-Feature vector (29 dimensions)
+feature vector (29 dimensions)
 --------------------------------
-  Extracted directly from a single event dict — no external feature pipeline
+  extracted directly from a single event dict - no external feature pipeline
   needed, so this works on raw events in a streaming context:
 
-  • Event category flags     (6)  — is_logon, is_process, is_network, etc.
-  • Process features         (5)  — cmdline_len, entropy, suspicious_tokens, etc.
-  • Temporal features        (5)  — hour, dow, is_off_hours, is_weekend, etc.
-  • Auth features            (4)  — is_failed_logon, is_privileged, is_new_src, etc.
-  • Rate features            (9)  — rolling counts over 1min/5min/1h windows,
+  • event category flags     (6)  - is_logon, is_process, is_network, etc.
+  • process features         (5)  - cmdline_len, entropy, suspicious_tokens, etc.
+  • temporal features        (5)  - hour, dow, is_off_hours, is_weekend, etc.
+  • auth features            (4)  - is_failed_logon, is_privileged, is_new_src, etc.
+  • rate features            (9)  - rolling counts over 1min/5min/1h windows,
                                      computed from in-memory event ring buffer
 """
 
@@ -69,19 +69,19 @@ from sklearn.preprocessing   import StandardScaler
 
 
 # ---------------------------------------------------------------------------
-# Constants
+# constants
 # ---------------------------------------------------------------------------
 
-BUFFER_SIZE      = 2_000    # rolling event buffer for IF retraining
-UPDATE_INTERVAL  = 200      # retrain IF every N events
+BUFFER_SIZE      = 2_000    # rolling event buffer for if retraining
+UPDATE_INTERVAL  = 200      # retrain if every n events
 MIN_EVENTS_FOR_IF = 50      # cold-start threshold
 FEATURE_DIM      = 29
 
-LAYER1_WEIGHT_WARM  = 0.70   # IF weight when warm
-LAYER2_WEIGHT_WARM  = 0.30   # SGD-OCSVM weight when warm
+LAYER1_WEIGHT_WARM  = 0.70   # if weight when warm
+LAYER2_WEIGHT_WARM  = 0.30   # sgd-ocsvm weight when warm
 LAYER2_WEIGHT_COLD  = 1.00   # pure online when cold
 
-# Suspicious command-line pattern
+# suspicious command-line pattern
 _SUSP_RE  = re.compile(
     r"powershell|-enc|-nop|bypass|invoke-|iex\b|downloadstring|"
     r"webclient|certutil|bitsadmin|wmic|mshta|rundll32|regsvr32|"
@@ -91,30 +91,30 @@ _SUSP_RE  = re.compile(
 _ENC_RE   = re.compile(r"-enc\b|/enc\b|base64", re.IGNORECASE)
 _PRIV_IDS = {4672, 4673, 4648}
 _FAIL_IDS = {4625, 4771}
-_NET_IDS  = {5156, 5158, 3}   # Windows Filtering Platform + Sysmon net
-_PROC_IDS = {4688, 4689, 1}   # process create/end + Sysmon
+_NET_IDS  = {5156, 5158, 3}   # windows filtering platform + sysmon net
+_PROC_IDS = {4688, 4689, 1}   # process create/end + sysmon
 _LOGON_IDS = {4624, 4625, 4648}
 
 
 def _make_rate_deque():
-    """Top-level factory for defaultdict — required for pickle compatibility."""
+    """top-level factory for defaultdict - required for pickle compatibility."""
     return collections.deque(maxlen=500)
 
 
 # ---------------------------------------------------------------------------
-# RealtimeScorer
+# `RealtimeScorer`
 # ---------------------------------------------------------------------------
 
 class RealtimeScorer:
     """
-    Online, per-event anomaly scorer for the primary detection model.
+    online, per-event anomaly scorer for the primary detection model.
 
-    Parameters
+    parameters
     ----------
-    contamination   : expected fraction of anomalous events (for IF)
-    update_interval : retrain IF every N events
+    contamination   : expected fraction of anomalous events (for if)
+    update_interval : retrain if every n events
     buffer_size     : max events in rolling training buffer
-    nu              : SGD-OCSVM margin parameter (0–1; higher = more sensitive)
+    nu              : sgd-ocsvm margin parameter (0-1; higher = more sensitive)
     random_state    : reproducibility seed
     """
 
@@ -132,64 +132,64 @@ class RealtimeScorer:
         self._event_count    = 0
         self._since_retrain  = 0
 
-        # Freeze flag — set True by ModelHealth when poisoning is suspected.
-        # Scoring continues but no learning (buffer / SGD updates) occurs.
+        # freeze flag - set true by `ModelHealth` when poisoning is suspected.
+        # scoring continues but no learning (buffer / sgd updates) occurs.
         self._frozen: bool = False
 
-        # Rolling buffer for IF training
+        # rolling buffer for if training
         self._buffer: collections.deque = collections.deque(maxlen=buffer_size)
 
-        # Layer 1 — Isolation Forest (retrained periodically)
+        # layer 1 - isolation forest (retrained periodically)
         self._if_model:   IsolationForest | None = None
         self._if_scaler:  StandardScaler         = StandardScaler()
         self._if_fitted:  bool                   = False
 
-        # Layer 2 — SGD One-Class SVM (updated every event)
+        # layer 2 - sgd one-class svm (updated every event)
         self._nystroem  = Nystroem(
             kernel="rbf", gamma=0.1, n_components=50, random_state=random_state
         )
         self._sgd_svm   = SGDOneClassSVM(nu=nu, random_state=random_state)
         self._sgd_scaler = StandardScaler()
         self._sgd_fitted  = False
-        self._sgd_warm    = False   # True after first partial_fit
+        self._sgd_warm    = False   # true after first partial_fit
 
-        # Rate counters: rolling windows by user/host
+        # rate counters: rolling windows by user/host
         # key → deque of timestamps (float seconds)
         self._rate_user:  dict[str, collections.deque] = collections.defaultdict(
             _make_rate_deque
         )
         self._rate_global: collections.deque = collections.deque(maxlen=10_000)
 
-        # Seen-entity tracking for novelty detection
+        # seen-entity tracking for novelty detection
         self._seen_users:    set = set()
         self._seen_hosts:    set = set()
         self._seen_procs:    set = set()
         self._seen_edges:    set = set()   # (user, host) tuples
 
-        # Performance stats
+        # performance stats
         self._score_times: collections.deque = collections.deque(maxlen=200)
 
     # ------------------------------------------------------------------
-    # Primary interface
+    # primary interface
     # ------------------------------------------------------------------
 
     def score_event(self, event: dict) -> dict:
         """
-        Score a single raw event dict (as received from parse_logs.py or
-        the Rust agent) and return a rich result dict.
+        score a single raw event dict (as received from parse_logs.py or
+        the rust agent) and return a rich result dict.
 
-        Parameters
+        parameters
         ----------
-        event : dict with fields like event_id, timestamp, SubjectUserName, etc.
+        event : dict with fields like event_id, timestamp, `SubjectUserName`, etc.
 
-        Returns
+        returns
         -------
         dict with keys:
-            anomaly_score   float [0–1]
-            severity        str   LOW / MEDIUM / HIGH / CRITICAL
+            anomaly_score   float [0-1]
+            severity        str   low / medium / high / critical
             is_anomaly      bool
-            layer1_score    float (IF score, or None if cold)
-            layer2_score    float (SGD-OCSVM score)
+            layer1_score    float (if score, or none if cold)
+            layer2_score    float (sgd-ocsvm score)
             feature_vector  list[float]
             novelty_flags   list[str]   (human-readable novelty signals)
             processing_ms   float
@@ -197,33 +197,33 @@ class RealtimeScorer:
         t0  = time.perf_counter()
         now = self._parse_ts(event.get("timestamp", ""))
 
-        # 1. Extract features
+        # 1. extract features
         fv, novelty_flags = self._extract_features(event, now)
 
-        # 2. Update rate counters + seen sets
+        # 2. update rate counters + seen sets
         self._update_state(event, fv, now)
 
-        # 3. Buffer event + retrain — skipped when frozen by secondary model
+        # 3. buffer event + retrain - skipped when frozen by secondary model
         self._event_count += 1
         if not self._frozen:
             self._buffer.append(fv)
             self._since_retrain += 1
-            # 4. Periodically retrain IF
+            # 4. periodically retrain if
             if self._since_retrain >= self.update_interval and \
                     len(self._buffer) >= MIN_EVENTS_FOR_IF:
                 self._retrain_if()
                 self._since_retrain = 0
 
-        # 5. Layer 1 score
+        # 5. layer 1 score
         l1_score = self._score_layer1(fv)
 
-        # 6. Layer 2 score (online update + score)
+        # 6. layer 2 score (online update + score)
         l2_score = self._score_layer2(fv)
 
-        # 7. Fuse layers
+        # 7. fuse layers
         final_score = self._fuse(l1_score, l2_score)
 
-        # 8. Apply novelty boost (hard-coded patterns always escalate)
+        # 8. apply novelty boost (hard-coded patterns always escalate)
         final_score = self._apply_novelty_boost(final_score, novelty_flags)
         final_score = float(np.clip(final_score, 0.0, 1.0))
 
@@ -245,11 +245,11 @@ class RealtimeScorer:
         }
 
     def score_batch(self, events: list[dict]) -> list[dict]:
-        """Score a list of events sequentially, maintaining state between them."""
+        """score a list of events sequentially, maintaining state between them."""
         return [self.score_event(e) for e in events]
 
     # ------------------------------------------------------------------
-    # Feature extraction
+    # feature extraction
     # ------------------------------------------------------------------
 
     def _extract_features(
@@ -258,8 +258,8 @@ class RealtimeScorer:
         now:   datetime | None,
     ) -> tuple[np.ndarray, list[str]]:
         """
-        Extract a 29-dimensional feature vector from a raw event dict.
-        Returns (feature_vector, novelty_flags).
+        extract a 29-dimensional feature vector from a raw event dict.
+        returns (feature_vector, novelty_flags).
         """
         eid      = int(event.get("event_id", 0) or 0)
         user     = str(event.get("SubjectUserName", event.get("user", "")) or "")
@@ -271,7 +271,7 @@ class RealtimeScorer:
 
         novelty: list[str] = []
 
-        # ── Event category flags (6) ───────────────────────────────────
+        # ── event category flags (6) ───────────────────────────────────
         f_is_logon   = float(eid in _LOGON_IDS)
         f_is_process = float(eid in _PROC_IDS)
         f_is_network = float(eid in _NET_IDS)
@@ -280,7 +280,7 @@ class RealtimeScorer:
         f_is_system  = float(user.lower() in ("system", "local service",
                                                "network service", ""))
 
-        # ── Process features (5) ───────────────────────────────────────
+        # ── process features (5) ───────────────────────────────────────
         f_cmdlen   = min(len(cmdline) / 500.0, 1.0)
         f_entropy  = self._entropy(cmdline)
         f_susp_tok = min(len(_SUSP_RE.findall(cmdline)) / 5.0, 1.0)
@@ -293,7 +293,7 @@ class RealtimeScorer:
         if f_office_spawn:
             novelty.append("office→process spawn")
 
-        # ── Temporal features (5) ──────────────────────────────────────
+        # ── temporal features (5) ──────────────────────────────────────
         hour          = ts.hour
         dow           = ts.weekday()
         f_hour_sin    = (np.sin(2 * np.pi * hour / 24) + 1) / 2
@@ -302,7 +302,7 @@ class RealtimeScorer:
         f_weekend     = float(dow >= 5)
         f_dow_norm    = dow / 6.0
 
-        # ── Auth / access features (4) ────────────────────────────────
+        # ── auth / access features (4) ────────────────────────────────
         f_new_user  = float(user not in self._seen_users and user != "")
         f_new_host  = float(host not in self._seen_hosts and host != "")
         f_new_proc  = float(proc not in self._seen_procs and proc != "")
@@ -313,7 +313,7 @@ class RealtimeScorer:
         if f_new_host:  novelty.append(f"new host: {host}")
         if f_new_edge:  novelty.append(f"new user→host edge: {user}→{host}")
 
-        # ── Rate features (9) — sliding windows ───────────────────────
+        # ── rate features (9) - sliding windows ───────────────────────
         now_ts     = ts.timestamp()
         user_ts    = self._rate_user.get(user, collections.deque())
         global_ts  = self._rate_global
@@ -328,7 +328,7 @@ class RealtimeScorer:
         f_global_1m = min(_count_window(global_ts, 60)   / 100.0, 1.0)
         f_global_5m = min(_count_window(global_ts, 300)  / 300.0, 1.0)
 
-        # Inter-event gap for this user
+        # inter-event gap for this user
         if user_ts:
             last = max(user_ts)
             gap  = min(now_ts - last, 3600) / 3600.0
@@ -336,7 +336,7 @@ class RealtimeScorer:
             gap = 1.0
         f_user_gap = gap
 
-        # Failed login burst
+        # failed login burst
         fail_key = f"__fail_{user}"
         fail_dq  = self._rate_user.get(fail_key, collections.deque())
         f_fail_rate = min(_count_window(fail_dq, 300) / 10.0, 1.0)
@@ -363,7 +363,7 @@ class RealtimeScorer:
             f_user_gap, f_fail_rate, f_priv_rate,
         ], dtype=float)
 
-        # Suspicious token combination escalation
+        # suspicious token combination escalation
         if f_susp_tok > 0.2 and f_encoded:
             novelty.append("encoded+suspicious command line")
         if f_susp_tok > 0.4:
@@ -372,7 +372,7 @@ class RealtimeScorer:
         return fv, novelty
 
     # ------------------------------------------------------------------
-    # State updates
+    # state updates
     # ------------------------------------------------------------------
 
     def _update_state(self, event: dict, fv: np.ndarray, now: datetime | None) -> None:
@@ -396,7 +396,7 @@ class RealtimeScorer:
             self._rate_user[f"__fail_{user}"].append(ts)
 
     # ------------------------------------------------------------------
-    # Layer 1 — Isolation Forest
+    # layer 1 - isolation forest
     # ------------------------------------------------------------------
 
     def _retrain_if(self) -> None:
@@ -423,7 +423,7 @@ class RealtimeScorer:
         try:
             Xs  = self._if_scaler.transform(fv.reshape(1, -1))
             raw = -self._if_model.decision_function(Xs)[0]
-            # Normalise using buffer stats
+            # normalise using buffer stats
             buf  = np.array(list(self._buffer))
             Xb   = self._if_scaler.transform(buf)
             raws = -self._if_model.decision_function(Xb)
@@ -435,13 +435,13 @@ class RealtimeScorer:
             return None
 
     # ------------------------------------------------------------------
-    # Layer 2 — SGD One-Class SVM (online)
+    # layer 2 - sgd one-class svm (online)
     # ------------------------------------------------------------------
 
     def _score_layer2(self, fv: np.ndarray) -> float:
         try:
             if not self._sgd_warm:
-                # Cold: fit scaler and SVM on first event
+                # cold: fit scaler and svm on first event
                 self._sgd_scaler.partial_fit(fv.reshape(1, -1))
                 Xs = self._sgd_scaler.transform(fv.reshape(1, -1))
                 Xk = self._nystroem.fit_transform(Xs)
@@ -454,21 +454,21 @@ class RealtimeScorer:
             Xs = self._sgd_scaler.transform(fv.reshape(1, -1))
             Xk = self._nystroem.transform(Xs)
 
-            # Score before update so we don't cheat
+            # score before update so we don't cheat
             raw = float(self._sgd_svm.score_samples(Xk)[0])
 
-            # Partial fit — online update (skipped when frozen)
+            # partial fit - online update (skipped when frozen)
             if not self._frozen:
                 self._sgd_svm.partial_fit(Xk)
 
-            # Normalise: score_samples range varies; use sigmoid squashing
+            # normalise: score_samples range varies; use sigmoid squashing
             score = float(1.0 / (1.0 + np.exp(raw)))   # high raw = normal = low anomaly
             return float(np.clip(score, 0.0, 1.0))
         except Exception:
             return 0.0
 
     # ------------------------------------------------------------------
-    # Fusion + classification
+    # fusion + classification
     # ------------------------------------------------------------------
 
     def _fuse(self, l1: float | None, l2: float) -> float:
@@ -476,16 +476,16 @@ class RealtimeScorer:
         if l1 is None:
             return l2
 
-        # Weight shifts toward IF as buffer fills
+        # weight shifts toward if as buffer fills
         warmup = min(n / 500.0, 1.0)
         w1 = LAYER2_WEIGHT_WARM + (LAYER1_WEIGHT_WARM - LAYER2_WEIGHT_WARM) * warmup
-        # w1 here is actually Layer1 weight
+        # w1 here is actually layer1 weight
         w1 = LAYER2_WEIGHT_WARM + (LAYER1_WEIGHT_WARM - LAYER2_WEIGHT_WARM) * warmup
         w2 = 1.0 - w1
         return float(w1 * l1 + w2 * l2)
 
     def _apply_novelty_boost(self, score: float, flags: list[str]) -> float:
-        """Certain novelty signals add a deterministic floor to the score."""
+        """certain novelty signals add a deterministic floor to the score."""
         if not flags:
             return score
         high_risk = {"encoded+suspicious command line", "office→process spawn",
@@ -510,7 +510,7 @@ class RealtimeScorer:
         return "LOW", False
 
     # ------------------------------------------------------------------
-    # Utilities
+    # utilities
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -558,7 +558,7 @@ class RealtimeScorer:
             return pickle.load(f)
 
 
-# Avoid circular import from _parse_ts
+# avoid circular import from _parse_ts
 try:
     import pandas as pd
 except ImportError:

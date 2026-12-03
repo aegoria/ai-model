@@ -2,72 +2,63 @@
 """
 run_aegoria_demo.py
 -------------------
-One-command demo of the full Aegoria cybersecurity pipeline.
+one command for the whole aegoria pipeline: rust scan (or demo data), ai analysis,
+dashboard storage, pdf report and a short summary.
 
-Runs the complete pipeline:
-  1. Rust telemetry scan (with testdata fallback)
-  2. AI threat analysis
-  3. Store report in dashboard
-  4. Generate PDF report
-  5. Print summary
-
-Usage:
+usage:
     python run_aegoria_demo.py
-    python run_aegoria_demo.py --demo      (force demo/testdata mode)
+    python run_aegoria_demo.py --demo
+    python run_aegoria_demo.py --report-file saved_report.json
 """
 
-import sys
 import os
+import sys
 
-# Ensure imports work
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "drift_detector"))
 
-from drift_detector.pipeline_orchestrator import run_pipeline
+from drift_detector.pipeline_orchestrator import PipelineError, build_parser, run_pipeline
+
+HELP = """
+  start the services first (one terminal each):
+    aegoria-rust                  cargo run
+    ai-model                      python -m uvicorn drift_detector.api_server:app --port 5001
+    dashboard backend             npm run dev   (aegoria-monitoring-dashboard/backend)
+"""
 
 
-def main():
-    demo_mode = "--demo" in sys.argv
-
-    print()
-    print("  ╔═══════════════════════════════════════════════╗")
-    print("  ║         AEGORIA SECURITY PLATFORM             ║")
-    print("  ║      Observe. Detect. Protect.                ║")
-    print("  ╚═══════════════════════════════════════════════╝")
-    print()
+def main() -> int:
+    args = build_parser().parse_args()
+    print("\n  aegoria  /  observe. detect. protect.\n")
 
     try:
-        result = run_pipeline(demo_mode=demo_mode)
-    except SystemExit:
-        print("\n  Pipeline failed. Ensure all services are running:")
-        print("    1. Rust engine:       cd aegoria-rust && cargo run")
-        print("    2. AI service:        cd ai-model && python3 -m uvicorn drift_detector.api_server:app --port 5000")
-        print("    3. Dashboard backend: cd aegoria-monitoring-dashboard/backend && npm run dev")
-        print()
+        result = run_pipeline(
+            rust_url=args.rust_url,
+            ai_url=args.ai_url,
+            dashboard_url=args.dashboard_url,
+            pdf_output=args.pdf_output,
+            skip_scan=args.skip_scan,
+            demo_mode=args.demo,
+            report_file=args.report_file,
+        )
+    except PipelineError as exc:
+        print(f"\n  pipeline stopped: {exc}\n{HELP}")
         return 1
 
-    rust = result.get("rust_report", {})
-    ai = result.get("ai_analysis", {})
-    pdf = result.get("pdf_path", "N/A")
-    stored = result.get("dashboard_result")
-
-    print()
-    print("  ┌─────────────────────────────────────────────┐")
-    print("  │           AEGORIA SCAN COMPLETE              │")
-    print("  ├─────────────────────────────────────────────┤")
-    print(f"  │  Risk Score:       {rust.get('risk_score', 0):<25}│")
-    print(f"  │  Risk Level:       {str(rust.get('risk_level', 'N/A')).upper():<25}│")
-    print(f"  │  Events Analyzed:  {rust.get('events_processed', 0):<25}│")
-    print(f"  │  AI Threat Score:  {ai.get('ai_threat_score', 'N/A'):<25}│")
-    print(f"  │  Classification:   {str(ai.get('ai_threat_classification', 'N/A')):<25}│")
-    print(f"  │  MITRE Technique:  {str(ai.get('primary_mitre_technique', 'N/A')):<25}│")
-    print(f"  │  Confidence:       {str(ai.get('confidence_score', 'N/A')):<25}│")
-    print("  ├─────────────────────────────────────────────┤")
-    print(f"  │  Dashboard:        {'Stored (ID: ' + str(stored.get('id', '?')) + ')' if stored else 'Not stored':<25}│")
-    print(f"  │  PDF Report:       {'Generated' if pdf != 'N/A' else 'Failed':<25}│")
-    print("  └─────────────────────────────────────────────┘")
-    print()
-    if pdf != "N/A":
-        print(f"  PDF: {pdf}")
+    rust, ai = result["rust_report"], result["ai_analysis"]
+    stored = result["dashboard_result"]
+    rows = [
+        ("risk score", rust.get("risk_score", 0)),
+        ("risk level", str(rust.get("risk_level", "n/a"))),
+        ("events", rust.get("events_processed", 0)),
+        ("ai score", ai.get("ai_threat_score", "n/a")),
+        ("class", ai.get("ai_threat_classification", "n/a")),
+        ("mitre", ai.get("primary_mitre_technique") or "n/a"),
+        ("dashboard", f"report #{stored['id']}" if stored else "not stored"),
+        ("pdf", result["pdf_path"]),
+    ]
+    width = max(len(k) for k, _ in rows)
+    for key, value in rows:
+        print(f"  {key:<{width}}  {value}")
     print()
     return 0
 

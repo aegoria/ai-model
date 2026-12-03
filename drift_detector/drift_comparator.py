@@ -1,40 +1,40 @@
 """
 drift_comparator.py
 -------------------
-Compares a "recent" behavioral window against a stored baseline profile
+compares a "recent" behavioral window against a stored baseline profile
 to detect slow, gradual drift that stays under the per-event anomaly threshold.
 
-The key insight
+the key insight
 ---------------
-A single event with anomaly_score = 0.45 looks unremarkable.
-But if the *distribution* of scores for user "alice" has shifted from a
+a single event with anomaly_score = 0.45 looks unremarkable.
+but if the *distribution* of scores for user "alice" has shifted from a
 weekly mean of 0.15 (baseline) to 0.40 (this week), that is a meaningful
-trend — the classic slow-burn attacker or compromised credential.
+trend - the classic slow-burn attacker or compromised credential.
 
-Statistical tests used
+statistical tests used
 ----------------------
-  PSI  (Population Stability Index)
-       Industry-standard metric from credit risk for detecting distribution
-       shift.  PSI < 0.1 = stable, 0.1-0.2 = moderate change, > 0.2 = drift.
-       Applied to: score distributions, hour-of-day histograms, event-ID histograms.
+  psi  (population stability index)
+       industry-standard metric from credit risk for detecting distribution
+       shift.  psi < 0.1 = stable, 0.1-0.2 = moderate change, > 0.2 = drift.
+       applied to: score distributions, hour-of-day histograms, event-id histograms.
 
-  KS   (Kolmogorov-Smirnov two-sample test)
-       Non-parametric test asking "do these two samples come from the same
-       distribution?".  Applied to all numeric behavioral features.
+  ks   (kolmogorov-smirnov two-sample test)
+       non-parametric test asking "do these two samples come from the same
+       distribution?".  applied to all numeric behavioral features.
 
-  Z-score on means
-       For each numeric feature, test whether the recent mean has shifted
-       more than N standard deviations from the baseline mean.
+  z-score on means
+       for each numeric feature, test whether the recent mean has shifted
+       more than n standard deviations from the baseline mean.
 
-  Categorical novelty score
-       Fraction of categorical values in the recent window that were
-       never observed in the baseline.  High novelty = new behaviour.
+  categorical novelty score
+       fraction of categorical values in the recent window that were
+       never observed in the baseline.  high novelty = new behaviour.
 
-Output
+output
 ------
-  DriftReport  — per-entity, per-feature drift assessment with:
-      • drift_score     [0–1]  aggregate drift magnitude
-      • drift_level     label  (STABLE / WATCH / DRIFTING / CRITICAL)
+  `DriftReport`  - per-entity, per-feature drift assessment with:
+      • drift_score     [0-1]  aggregate drift magnitude
+      • drift_level     label  (stable / watch / drifting / critical)
       • contributing    list of features most responsible for drift
       • psi_scores      dict
       • ks_results      dict
@@ -58,34 +58,34 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 
 # ---------------------------------------------------------------------------
-# Thresholds
+# thresholds
 # ---------------------------------------------------------------------------
 
 PSI_WATCH     = 0.10   # moderate distribution change
 PSI_DRIFT     = 0.20   # significant drift
 PSI_CRITICAL  = 0.35   # severe drift
 
-KS_PVALUE     = 0.05   # KS test significance level
+KS_PVALUE     = 0.05   # ks test significance level
 ZSCORE_WARN   = 2.0    # z-score threshold for mean shift warning
 ZSCORE_DRIFT  = 3.5    # z-score threshold for mean shift alert
 
 NOVELTY_WARN  = 0.15   # 15% new categorical values = worth noting
 NOVELTY_DRIFT = 0.40   # 40% new categorical values = significant
 
-# Drift level bands (aggregate drift score)
+# drift level bands (aggregate drift score)
 DRIFT_STABLE   = 0.20
 DRIFT_WATCH    = 0.40
 DRIFT_DRIFTING = 0.65
 
 
 # ---------------------------------------------------------------------------
-# DriftReport
+# `DriftReport`
 # ---------------------------------------------------------------------------
 
 @dataclass
 class DriftReport:
     """
-    Complete drift assessment for a single entity over a comparison window.
+    complete drift assessment for a single entity over a comparison window.
     """
     entity_name:   str
     entity_type:   str
@@ -93,7 +93,7 @@ class DriftReport:
     window_end:    str
     event_count:   int
 
-    drift_score:   float         = 0.0     # 0–1 aggregate
+    drift_score:   float         = 0.0     # 0-1 aggregate
     drift_level:   str           = "STABLE"
     contributing:  list[str]     = field(default_factory=list)
 
@@ -144,16 +144,16 @@ class DriftReport:
 
 
 # ---------------------------------------------------------------------------
-# DriftComparator
+# `DriftComparator`
 # ---------------------------------------------------------------------------
 
 class DriftComparator:
     """
-    Compares recent behavioral windows against stored baseline profiles.
+    compares recent behavioral windows against stored baseline profiles.
 
-    Parameters
+    parameters
     ----------
-    profiler      : fitted BaselineProfiler with stored entity profiles
+    profiler      : fitted `BaselineProfiler` with stored entity profiles
     min_events    : minimum recent events needed to run a comparison
     """
 
@@ -166,7 +166,7 @@ class DriftComparator:
         self.min_events = min_events
 
     # ------------------------------------------------------------------
-    # Main entry point
+    # main entry point
     # ------------------------------------------------------------------
 
     def compare(
@@ -175,17 +175,17 @@ class DriftComparator:
         recent_feats: dict[str, pd.DataFrame] | None = None,
     ) -> list[DriftReport]:
         """
-        Run drift comparison for all entities found in recent_df.
+        run drift comparison for all entities found in recent_df.
 
-        Parameters
+        parameters
         ----------
-        recent_df    : recent log window (last N days / hours)
+        recent_df    : recent log window (last n days / hours)
         recent_feats : optional pre-built feature dict (from build_all_features)
-                       if None, it will be built here
+                       if none, it will be built here
 
-        Returns
+        returns
         -------
-        List of DriftReport objects, sorted by drift_score descending
+        list of `DriftReport` objects, sorted by drift_score descending
         """
         from features import build_all_features
 
@@ -195,7 +195,7 @@ class DriftComparator:
             print("[Comparator] Building features for recent window ...")
             recent_feats = build_all_features(recent_df)
 
-        # Merge features into recent_df for easy per-entity access
+        # merge features into recent_df for easy per-entity access
         enriched = pd.concat(
             [recent_df.reset_index(drop=True)] +
             [v.reset_index(drop=True) for v in recent_feats.values()],
@@ -225,7 +225,7 @@ class DriftComparator:
         return reports
 
     # ------------------------------------------------------------------
-    # Per-entity comparison
+    # per-entity comparison
     # ------------------------------------------------------------------
 
     def _compare_entity(
@@ -246,7 +246,7 @@ class DriftComparator:
 
         component_scores = []
 
-        # ── 1. Temporal distribution drift ────────────────────────────
+        # ── 1. temporal distribution drift ────────────────────────────
         if len(ts):
             hour_recent = np.bincount(ts.dt.hour.values, minlength=24).astype(float)
             dow_recent  = np.bincount(ts.dt.dayofweek.values, minlength=7).astype(float)
@@ -278,7 +278,7 @@ class DriftComparator:
                 )
                 report.contributing.append("day_of_week")
 
-        # ── 2. Event-ID distribution drift ────────────────────────────
+        # ── 2. event-id distribution drift ────────────────────────────
         if "event_id" in recent.columns and baseline.event_id_dist:
             eid_recent   = recent["event_id"].value_counts(normalize=True).to_dict()
             eid_psi      = _psi_categorical(baseline.event_id_dist, eid_recent)
@@ -287,12 +287,12 @@ class DriftComparator:
 
             if eid_psi > PSI_DRIFT:
                 report.alerts.append(
-                    f"Event-ID mix changed (PSI={eid_psi:.3f}) — "
+                    f"Event-ID mix changed (PSI={eid_psi:.3f}) - "
                     f"different activity types observed"
                 )
                 report.contributing.append("event_id_mix")
 
-        # ── 3. Numeric feature drift (KS + Z-score) ───────────────────
+        # ── 3. numeric feature drift (ks + z-score) ───────────────────
         numeric_weight = 0.40 / max(len(baseline.numeric_stats), 1)
 
         for feat, bstats in baseline.numeric_stats.items():
@@ -309,7 +309,7 @@ class DriftComparator:
             if len(baseline_sample) < 5:
                 continue
 
-            # KS test
+            # ks test
             ks_stat, ks_p = scipy_stats.ks_2samp(baseline_sample, recent_vals)
             significant    = bool(ks_p < KS_PVALUE)
             report.ks_results[feat] = {
@@ -318,14 +318,14 @@ class DriftComparator:
                 "significant": significant,
             }
 
-            # Z-score on mean shift
+            # z-score on mean shift
             baseline_std = max(bstats["std"], 1e-6)
             z = (recent_vals.mean() - bstats["mean"]) / (
                 baseline_std / np.sqrt(len(recent_vals))
             )
             report.z_scores[feat] = round(float(z), 3)
 
-            # Combine into a component score
+            # combine into a component score
             feat_score = 0.0
             if significant:
                 feat_score += ks_stat * 0.5
@@ -344,7 +344,7 @@ class DriftComparator:
 
             component_scores.append(min(feat_score, 1.0) * numeric_weight)
 
-        # ── 4. Categorical novelty ─────────────────────────────────────
+        # ── 4. categorical novelty ─────────────────────────────────────
         cat_cols = ["NewProcessName", "ParentProcessName", "computer"]
         cat_weight = 0.20 / max(len(cat_cols), 1)
 
@@ -370,14 +370,14 @@ class DriftComparator:
                 if col not in report.contributing:
                     report.contributing.append(col)
 
-        # ── Aggregate ──────────────────────────────────────────────────
+        # ── aggregate ──────────────────────────────────────────────────
         report.drift_score = float(np.clip(sum(component_scores), 0.0, 1.0))
         report.drift_level = _drift_level(report.drift_score)
 
         return report
 
     # ------------------------------------------------------------------
-    # Helpers
+    # helpers
     # ------------------------------------------------------------------
 
     def _resolve_entity_col(self, df: pd.DataFrame) -> str:
@@ -409,7 +409,7 @@ class DriftComparator:
 
 
 # ---------------------------------------------------------------------------
-# Statistical helpers
+# statistical helpers
 # ---------------------------------------------------------------------------
 
 def _psi(
@@ -419,8 +419,8 @@ def _psi(
     eps:      float = 1e-8,
 ) -> float:
     """
-    Population Stability Index for two pre-binned distributions.
-    Inputs are normalised frequency arrays of the same length.
+    population stability index for two pre-binned distributions.
+    inputs are normalised frequency arrays of the same length.
     """
     b = np.array(baseline, dtype=float) + eps
     r = np.array(recent,   dtype=float) + eps
@@ -434,7 +434,7 @@ def _psi_categorical(
     recent:   dict,
     eps:      float = 1e-8,
 ) -> float:
-    """PSI for categorical distributions expressed as {value: frequency} dicts."""
+    """psi for categorical distributions expressed as {value: frequency} dicts."""
     keys = set(baseline) | set(recent)
     b    = np.array([baseline.get(k, eps) for k in keys], dtype=float)
     r    = np.array([recent.get(k,   eps) for k in keys], dtype=float)
@@ -444,7 +444,7 @@ def _psi_categorical(
 
 
 def _safe_normalise(arr: np.ndarray) -> None:
-    """In-place normalisation; no-op if sum is zero."""
+    """in-place normalisation; no-op if sum is zero."""
     total = arr.sum()
     if total > 0:
         arr /= total

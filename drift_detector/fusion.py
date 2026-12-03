@@ -1,26 +1,26 @@
 """
 fusion.py
 ---------
-Combines the four sub-detector scores into a single per-event anomaly score.
+combines the four sub-detector scores into a single per-event anomaly score.
 
-Fusion strategies
+fusion strategies
 -----------------
   weighted_mean   (default)
-      Each detector contributes proportionally to its assigned weight.
-      Best when you have domain knowledge about which signals matter most.
+      each detector contributes proportionally to its assigned weight.
+      best when you have domain knowledge about which signals matter most.
 
   max
-      Take the maximum sub-score.  Guarantees that a strong signal from
-      any one detector always surfaces — good for high-recall requirements.
+      take the maximum sub-score.  guarantees that a strong signal from
+      any one detector always surfaces - good for high-recall requirements.
 
   softmax_weighted
-      Apply softmax to the weights first (makes them sum to 1 regardless of
-      raw values) then compute weighted mean.  Useful during tuning when
+      apply softmax to the weights first (makes them sum to 1 regardless of
+      raw values) then compute weighted mean.  useful during tuning when
       you want relative importance rather than absolute weights.
 
   geometric_mean
-      Geometric mean rewards events that score high across *multiple*
-      detectors simultaneously.  Reduces FPs from single-detector noise.
+      geometric mean rewards events that score high across *multiple*
+      detectors simultaneously.  reduces fps from single-detector noise.
 """
 
 from __future__ import annotations
@@ -32,11 +32,11 @@ from typing import Literal
 
 FusionStrategy = Literal["weighted_mean", "max", "softmax_weighted", "geometric_mean"]
 
-# Default detector weights — can be overridden at construction time.
-# Higher weight = that detector's score influences the final score more.
+# default detector weights - can be overridden at construction time.
+# higher weight = that detector's score influences the final score more.
 DEFAULT_WEIGHTS = {
     "ueba":     0.25,
-    "process":  0.35,   # Highest: command-line anomalies are very reliable
+    "process":  0.35,   # highest: command-line anomalies are very reliable
     "lateral":  0.25,
     "temporal": 0.15,
 }
@@ -44,17 +44,17 @@ DEFAULT_WEIGHTS = {
 
 class ScoreFusion:
     """
-    Merges per-event scores from multiple detectors into one anomaly score.
+    merges per-event scores from multiple detectors into one anomaly score.
 
-    Parameters
+    parameters
     ----------
     weights  : dict[str, float]  optional
-        Detector name → weight.  Values do not need to sum to 1.
-    strategy : FusionStrategy
-        How to combine scores.  See module docstring.
+        detector name → weight.  values do not need to sum to 1.
+    strategy : `FusionStrategy`
+        how to combine scores.  see module docstring.
     threshold : float
-        Events with fused_score >= threshold are flagged as anomalous.
-        Applies only to the `flag()` helper; scoring itself is always 0–1.
+        events with fused_score >= threshold are flagged as anomalous.
+        applies only to the `flag()` helper; scoring itself is always 0-1.
     """
 
     def __init__(
@@ -68,23 +68,23 @@ class ScoreFusion:
         self.threshold = threshold
 
     # ------------------------------------------------------------------
-    # Core fusion
+    # core fusion
     # ------------------------------------------------------------------
 
     def fuse(self, scores: dict[str, np.ndarray]) -> np.ndarray:
         """
-        Parameters
+        parameters
         ----------
-        scores : dict mapping detector name → 1-D score array (values in [0,1])
+        scores : dict mapping detector name → 1-d score array (values in [0,1])
 
-        Returns
+        returns
         -------
         fused : np.ndarray of shape (n_events,) with values in [0, 1]
         """
         if not scores:
             raise ValueError("scores dict is empty")
 
-        # Align keys to what was supplied
+        # align keys to what was supplied
         keys     = list(scores.keys())
         raw_w    = np.array([self.weights.get(k, 1.0) for k in keys], dtype=float)
         matrix   = np.column_stack([scores[k] for k in keys])   # (n, n_detectors)
@@ -102,22 +102,22 @@ class ScoreFusion:
             fused  = matrix @ w
 
         elif self.strategy == "geometric_mean":
-            # Add small epsilon to avoid zero-score products killing everything
+            # add small epsilon to avoid zero-score products killing everything
             eps    = 1e-6
             fused  = np.exp(np.log(matrix + eps).mean(axis=1))
 
         else:
             raise ValueError(f"Unknown strategy: {self.strategy!r}")
 
-        # Clip to [0, 1] to handle any floating-point overshoot
+        # clip to [0, 1] to handle any floating-point overshoot
         return np.clip(fused, 0.0, 1.0)
 
     # ------------------------------------------------------------------
-    # Convenience helpers
+    # convenience helpers
     # ------------------------------------------------------------------
 
     def flag(self, fused_scores: np.ndarray) -> np.ndarray:
-        """Return boolean array: True where fused_score >= threshold."""
+        """return boolean array: true where fused_score >= threshold."""
         return fused_scores >= self.threshold
 
     def build_result_df(
@@ -127,9 +127,9 @@ class ScoreFusion:
         fused: np.ndarray,
     ) -> pd.DataFrame:
         """
-        Attach all scores to the original event DataFrame.
+        attach all scores to the original event `DataFrame`.
 
-        Returns a copy with added columns:
+        returns a copy with added columns:
             score_ueba, score_process, score_lateral, score_temporal,
             anomaly_score, is_anomaly
         """
@@ -141,7 +141,7 @@ class ScoreFusion:
         out["anomaly_score"] = fused
         out["is_anomaly"]    = self.flag(fused)
 
-        # Human-readable severity band
+        # human-readable severity band
         out["severity"] = pd.cut(
             fused,
             bins=[0.0, 0.40, 0.65, 0.85, 1.01],
@@ -152,7 +152,7 @@ class ScoreFusion:
         return out
 
     def summary(self, result_df: pd.DataFrame) -> pd.DataFrame:
-        """Print a quick breakdown by severity band."""
+        """print a quick breakdown by severity band."""
         counts = result_df["severity"].value_counts().reindex(
             ["CRITICAL", "HIGH", "MEDIUM", "LOW"], fill_value=0
         )

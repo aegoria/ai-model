@@ -1,22 +1,22 @@
 """
 detectors/temporal.py
 ---------------------
-Temporal / time-of-day behavioral drift detector.
+temporal / time-of-day behavioral drift detector.
 
-Model  : Gaussian Mixture Model (GMM) on temporal features.
-Why    : Normal user activity clusters around predictable time windows
-         (work hours on weekdays).  A GMM learns these multi-modal clusters.
-         Events outside all clusters get a low likelihood → high anomaly score.
+model  : gaussian mixture model (gmm) on temporal features.
+why    : normal user activity clusters around predictable time windows
+         (work hours on weekdays).  a gmm learns these multi-modal clusters.
+         events outside all clusters get a low likelihood → high anomaly score.
 
-         Falls back to a statistical z-score approach when sample count is
-         too small to fit a GMM reliably (< 50 events).
+         falls back to a statistical z-score approach when sample count is
+         too small to fit a gmm reliably (< 50 events).
 
-Drift signals targeted
+drift signals targeted
 ----------------------
-  - Activity at unusual hours (2 AM logins for a 9-to-5 user)
-  - Weekend activity from accounts that never work weekends
-  - Sudden burst inter-event patterns (automated tooling rhythm)
-  - Compressed inter-event timing suggesting scripted execution
+  - activity at unusual hours (2 am logins for a 9-to-5 user)
+  - weekend activity from accounts that never work weekends
+  - sudden burst inter-event patterns (automated tooling rhythm)
+  - compressed inter-event timing suggesting scripted execution
 """
 
 import numpy as np
@@ -27,23 +27,23 @@ from sklearn.preprocessing import StandardScaler
 from .base import BaseDetector
 
 
-# Minimum events needed to attempt GMM fitting
+# minimum events needed to attempt gmm fitting
 _GMM_MIN_SAMPLES = 50
 
 
 class TemporalDetector(BaseDetector):
     """
-    GMM-based temporal drift detector.
+    gmm-based temporal drift detector.
 
-    Parameters
+    parameters
     ----------
     n_components : int
-        Number of Gaussian mixture components.  3–5 works for most orgs
+        number of gaussian mixture components.  3-5 works for most orgs
         (early-morning, core hours, evening, off-hours, weekend).
     contamination : float
-        Used only for the z-score fallback path.
+        used only for the z-score fallback path.
     covariance_type : str
-        GMM covariance structure.  'full' is most expressive.
+        gmm covariance structure.  'full' is most expressive.
     random_state : int
     """
 
@@ -87,7 +87,7 @@ class TemporalDetector(BaseDetector):
         X = self._extract(features)
 
         if len(X) < _GMM_MIN_SAMPLES:
-            # Fall back to z-score on the raw feature matrix
+            # fall back to z-score on the raw feature matrix
             print(f"  [{self.name}] small sample ({len(X)}); using z-score fallback")
             self._use_fallback  = True
             X_scaled            = self._scaler.fit_transform(X)
@@ -111,19 +111,19 @@ class TemporalDetector(BaseDetector):
         X_scaled = self._scaler.transform(X)
 
         if self._use_fallback:
-            # Mahalanobis-ish z-score: mean squared z over all features
+            # mahalanobis-ish z-score: mean squared z over all features
             z   = (X_scaled - self._fallback_mean) / self._fallback_std
             raw = np.sqrt((z ** 2).mean(axis=1))
         else:
-            # Negative log-likelihood: higher = less likely = more anomalous
+            # negative log-likelihood: higher = less likely = more anomalous
             raw = -self._gmm.score_samples(X_scaled)
 
         return self._normalise_scores(raw)
 
     def time_profile(self, features: pd.DataFrame) -> pd.DataFrame:
         """
-        Returns a summary of the temporal distribution for diagnostics.
-        Shows average event counts per hour-of-day bucket.
+        returns a summary of the temporal distribution for diagnostics.
+        shows average event counts per hour-of-day bucket.
         """
         if "hour_of_day" not in features.columns:
             return pd.DataFrame()

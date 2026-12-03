@@ -1,30 +1,30 @@
 """
 baseline_profiler.py
 --------------------
-Aggregates historical log data into statistical behavioral profiles for
-each entity (user, host, process).  These profiles are the "normal" ground
+aggregates historical log data into statistical behavioral profiles for
+each entity (user, host, process).  these profiles are the "normal" ground
 truth that the drift comparator measures against.
 
-What is a behavioral profile?
+what is a behavioral profile?
 ------------------------------
-For each entity we compute a set of distribution descriptors over a
-historical window — not just means and stds, but full percentile vectors
-and categorical frequency tables.  This lets the drift comparator detect:
+for each entity we compute a set of distribution descriptors over a
+historical window - not just means and stds, but full percentile vectors
+and categorical frequency tables.  this lets the drift comparator detect:
 
-  • Shift in central tendency   (mean login hour drifts from 9 AM to 11 PM)
-  • Shift in spread             (activity becomes more erratic)
-  • Shift in tail behaviour     (new extreme values appear)
-  • Categorical novelty         (new processes / hosts never seen before)
+  • shift in central tendency   (mean login hour drifts from 9 am to 11 pm)
+  • shift in spread             (activity becomes more erratic)
+  • shift in tail behaviour     (new extreme values appear)
+  • categorical novelty         (new processes / hosts never seen before)
 
-Profile dimensions
+profile dimensions
 ------------------
-  TEMPORAL  : hour-of-day distribution, day-of-week distribution,
+  temporal  : hour-of-day distribution, day-of-week distribution,
                inter-event gap statistics
-  VOLUME    : events/day, events/hour, burst metrics
-  PROCESS   : top-N process histogram, entropy of process diversity,
+  volume    : events/day, events/hour, burst metrics
+  process   : top-n process histogram, entropy of process diversity,
                suspicious-token rate
-  AUTH      : logon success rate, unique host count, privilege use rate
-  LATERAL   : avg fan-out, new-edge rate, privilege-logon rate
+  auth      : logon success rate, unique host count, privilege use rate
+  lateral   : avg fan-out, new-edge rate, privilege-logon rate
 """
 
 from __future__ import annotations
@@ -45,33 +45,33 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 
 # ---------------------------------------------------------------------------
-# Constants
+# constants
 # ---------------------------------------------------------------------------
 
-# Percentile breakpoints stored per numeric feature
+# percentile breakpoints stored per numeric feature
 _PERCENTILES = [5, 10, 25, 50, 75, 90, 95, 99]
 
-# Number of top values to keep in categorical histograms
+# number of top values to keep in categorical histograms
 _TOP_K_CATS = 20
 
-# Minimum events per entity to build a reliable profile
+# minimum events per entity to build a reliable profile
 MIN_EVENTS_FOR_PROFILE = 10
 
 
 # ---------------------------------------------------------------------------
-# EntityProfile
+# `EntityProfile`
 # ---------------------------------------------------------------------------
 
 class EntityProfile:
     """
-    Statistical behavioral profile for a single entity (user/host/process).
+    statistical behavioral profile for a single entity (user/host/process).
 
-    Stores:
+    stores:
       numeric_stats   : dict of feature → {mean, std, percentiles[], n}
       cat_freqs       : dict of feature → {value: relative_frequency}
       hour_dist       : 24-bin normalised histogram of activity by hour
       dow_dist        : 7-bin normalised histogram by day-of-week
-      event_id_dist   : normalised histogram of Windows Event IDs seen
+      event_id_dist   : normalised histogram of windows event ids seen
       meta            : entity name, type, window dates, event count
     """
 
@@ -112,17 +112,17 @@ class EntityProfile:
 
 
 # ---------------------------------------------------------------------------
-# BaselineProfiler
+# `BaselineProfiler`
 # ---------------------------------------------------------------------------
 
 class BaselineProfiler:
     """
-    Builds and persists a collection of EntityProfile objects from a
-    historical log DataFrame.
+    builds and persists a collection of `EntityProfile` objects from a
+    historical log `DataFrame`.
 
-    Parameters
+    parameters
     ----------
-    entity_col    : which column identifies the entity (default: SubjectUserName)
+    entity_col    : which column identifies the entity (default: `SubjectUserName`)
     entity_type   : label for the entity type ('user', 'host', etc.)
     min_events    : minimum events required to build a profile for an entity
     profile_dir   : where to save/load profiles on disk
@@ -143,16 +143,16 @@ class BaselineProfiler:
         self.profile_dir.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------
-    # Build
+    # build
     # ------------------------------------------------------------------
 
     def fit(self, df: pd.DataFrame) -> "BaselineProfiler":
         """
-        Build profiles for every entity in df that has >= min_events records.
+        build profiles for every entity in df that has >= min_events records.
 
-        Parameters
+        parameters
         ----------
-        df : parsed log DataFrame (output of parse_logs.py or LogStore)
+        df : parsed log `DataFrame` (output of parse_logs.py or `LogStore`)
         """
         df = self._prepare(df)
 
@@ -182,11 +182,11 @@ class BaselineProfiler:
         entity_name: str,
         df: pd.DataFrame,
     ) -> EntityProfile:
-        """Compute all statistics for one entity."""
+        """compute all statistics for one entity."""
         profile = EntityProfile(entity_name, self.entity_type)
         ts      = pd.to_datetime(df["timestamp"], utc=True, errors="coerce").dropna()
 
-        # ── Meta ──────────────────────────────────────────────────────
+        # ── meta ──────────────────────────────────────────────────────
         profile.meta.update({
             "event_count":  len(df),
             "window_start": str(ts.min().date()) if len(ts) else None,
@@ -194,24 +194,24 @@ class BaselineProfiler:
             "built_at":     datetime.now(timezone.utc).isoformat(),
         })
 
-        # ── Temporal distributions ─────────────────────────────────────
+        # ── temporal distributions ─────────────────────────────────────
         if len(ts):
             hours = ts.dt.hour.values
             dows  = ts.dt.dayofweek.values
             profile.hour_dist = np.bincount(hours, minlength=24).astype(float)
             profile.dow_dist  = np.bincount(dows,  minlength=7).astype(float)
-            # Normalise to relative frequencies
+            # normalise to relative frequencies
             if profile.hour_dist.sum() > 0:
                 profile.hour_dist /= profile.hour_dist.sum()
             if profile.dow_dist.sum() > 0:
                 profile.dow_dist  /= profile.dow_dist.sum()
 
-        # ── Event ID distribution ──────────────────────────────────────
+        # ── event id distribution ──────────────────────────────────────
         if "event_id" in df.columns:
             counts = df["event_id"].value_counts(normalize=True)
             profile.event_id_dist = counts.to_dict()
 
-        # ── Numeric feature stats ──────────────────────────────────────
+        # ── numeric feature stats ──────────────────────────────────────
         numeric_cols = [
             "user_logon_rate_1h", "user_failed_logon_1h",
             "user_unique_hosts_1h", "user_priv_use_1h",
@@ -235,11 +235,11 @@ class BaselineProfiler:
                 "percentiles": {
                     p: float(np.percentile(vals, p)) for p in _PERCENTILES
                 },
-                # Store raw sample (capped at 500) for KS test later
+                # store raw sample (capped at 500) for ks test later
                 "_sample": vals[:500].tolist(),
             }
 
-        # ── Categorical frequency tables ───────────────────────────────
+        # ── categorical frequency tables ───────────────────────────────
         cat_cols = ["NewProcessName", "ParentProcessName", "computer", "channel"]
         for col in cat_cols:
             if col not in df.columns:
@@ -252,7 +252,7 @@ class BaselineProfiler:
             )
             profile.cat_freqs[col] = counts.to_dict()
 
-        # ── Volume stats ───────────────────────────────────────────────
+        # ── volume stats ───────────────────────────────────────────────
         if len(ts) > 1:
             days_span = max((ts.max() - ts.min()).days, 1)
             profile.numeric_stats["events_per_day"] = {
@@ -266,11 +266,11 @@ class BaselineProfiler:
         return profile
 
     # ------------------------------------------------------------------
-    # Persistence
+    # persistence
     # ------------------------------------------------------------------
 
     def save(self, path: str | None = None) -> str:
-        """Pickle all profiles to disk."""
+        """pickle all profiles to disk."""
         out = path or str(self.profile_dir / "baseline_profiles.pkl")
         with open(out, "wb") as f:
             pickle.dump(self.profiles, f)
@@ -278,7 +278,7 @@ class BaselineProfiler:
         return out
 
     def load(self, path: str | None = None) -> "BaselineProfiler":
-        """Load profiles from disk."""
+        """load profiles from disk."""
         src = path or str(self.profile_dir / "baseline_profiles.pkl")
         with open(src, "rb") as f:
             self.profiles = pickle.load(f)
@@ -287,8 +287,8 @@ class BaselineProfiler:
 
     def save_json(self, path: str | None = None) -> str:
         """
-        Export a human-readable JSON summary (no raw samples — just stats).
-        Useful for auditing what the baseline looks like.
+        export a human-readable json summary (no raw samples - just stats).
+        useful for auditing what the baseline looks like.
         """
         out = path or str(self.profile_dir / "baseline_summary.json")
         summary = {}
@@ -310,7 +310,7 @@ class BaselineProfiler:
         return out
 
     # ------------------------------------------------------------------
-    # Helpers
+    # helpers
     # ------------------------------------------------------------------
 
     def _prepare(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -321,7 +321,7 @@ class BaselineProfiler:
         return df
 
     def _resolve_entity_col(self, df: pd.DataFrame) -> str:
-        """Fall back gracefully if the preferred entity column is missing."""
+        """fall back gracefully if the preferred entity column is missing."""
         for col in [self.entity_col, "SubjectUserName", "user", "computer"]:
             if col in df.columns:
                 return col
@@ -338,23 +338,23 @@ class BaselineProfiler:
 
 
 # ---------------------------------------------------------------------------
-# Aggregated training dataset builder
+# aggregated training dataset builder
 # ---------------------------------------------------------------------------
 
 class AggregatedTrainer:
     """
-    Trains the secondary model (all four detectors) on aggregated data
-    from multiple log files / date ranges via the LogStore.
+    trains the secondary model (all four detectors) on aggregated data
+    from multiple log files / date ranges via the `LogStore`.
 
-    Handles:
-      - Loading N days of logs as a single training corpus
-      - Splitting into train (older) / validation (recent) windows
-      - Fitting BaselineProfiler + DriftDetectionPipeline together
-      - Saving everything to a versioned checkpoint directory
+    handles:
+      - loading n days of logs as a single training corpus
+      - splitting into train (older) / validation (recent) windows
+      - fitting `BaselineProfiler` + `DriftDetectionPipeline` together
+      - saving everything to a versioned checkpoint directory
 
-    Parameters
+    parameters
     ----------
-    store          : LogStore instance
+    store          : `LogStore` instance
     train_days     : number of days to use as training data
     val_days       : number of most-recent days to hold out for validation
     checkpoint_dir : where to write trained artifacts
@@ -379,9 +379,9 @@ class AggregatedTrainer:
         threshold:     float = 0.65,
     ) -> dict:
         """
-        Full training run.
+        full training run.
 
-        Returns
+        returns
         -------
         dict with keys: pipeline, profiler, train_df, val_df, metrics
         """
@@ -392,7 +392,7 @@ class AggregatedTrainer:
         print("  AGGREGATED TRAINING RUN")
         print("═"*60)
 
-        # 1. Load data
+        # 1. load data
         today      = datetime.now(timezone.utc).date()
         val_start  = today - timedelta(days=self.val_days)
         train_end  = val_start - timedelta(days=1)
@@ -420,10 +420,10 @@ class AggregatedTrainer:
         print(f"  Training events : {len(train_df):,}")
         print(f"  Validation events: {len(val_df):,}")
 
-        # 2. Build baseline profiles
+        # 2. build baseline profiles
         print("\n  Building baseline profiles ...")
         profiler = BaselineProfiler(profile_dir=str(self.checkpoint_dir / "profiles"))
-        # Feature-enrich training data before profiling
+        # feature-enrich training data before profiling
         train_feats = build_all_features(train_df)
         train_enriched = pd.concat(
             [train_df.reset_index(drop=True)] +
@@ -434,7 +434,7 @@ class AggregatedTrainer:
         profiler.save()
         profiler.save_json()
 
-        # 3. Train all detectors
+        # 3. train all detectors
         print("\n  Training detectors ...")
         pipeline = DriftDetectionPipeline(
             contamination=contamination,
@@ -443,7 +443,7 @@ class AggregatedTrainer:
         pipeline.run_incremental(train_df, val_df)   # fit on train, score val
         pipeline.save_models(str(self.checkpoint_dir / "models"))
 
-        # 4. Validation metrics
+        # 4. validation metrics
         print("\n  Computing validation metrics ...")
         metrics = self._compute_val_metrics(pipeline, val_df)
         self._save_metrics(metrics)
@@ -465,7 +465,7 @@ class AggregatedTrainer:
         pipeline,
         val_df: pd.DataFrame,
     ) -> dict:
-        """Basic validation stats: score distribution, flagging rate."""
+        """basic validation stats: score distribution, flagging rate."""
         result = pipeline.run(val_df)
         flagged = result["is_anomaly"].sum()
         return {

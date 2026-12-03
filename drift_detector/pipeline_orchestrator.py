@@ -1,30 +1,33 @@
 """
 pipeline_orchestrator.py
 ------------------------
-Coordinates the full Aegoria pipeline:
+runs the full aegoria pipeline across the three services:
 
-  1. Trigger Rust engine scan     → POST http://localhost:3000/scan
-  2. Retrieve full report         → GET  http://localhost:3000/report
-     (fallback: run `aegoria-rust demo` CLI if scan returns 0 events)
-  3. Send to AI analysis service  → POST http://localhost:5000/analyze
-  4. Merge Rust + AI results
-  5. Store in dashboard backend   → POST http://localhost:3001/reports
-  6. Generate PDF report
+  0. preflight          check /health on every service
+  1. rust scan          post {rust}/scan
+  2. rust report        get  {rust}/report   (falls back to `aegoria-rust demo`)
+  3. ai analysis        post {ai}/analyze
+  4. merge              rust report + ai analysis
+  5. store              post {dashboard}/reports   (x-aegoria-token header)
+  6. pdf                reports/aegoria_final_report.pdf
 
-Usage:
+every url can be set by flag, environment variable or an ai-model/.env file:
+  aegoria_rust_url, aegoria_ai_url, aegoria_dashboard_url, aegoria_ingest_token
+
+usage:
     python pipeline_orchestrator.py
-    python pipeline_orchestrator.py --rust-url http://localhost:3000
-    python pipeline_orchestrator.py --skip-scan
-    python pipeline_orchestrator.py --demo       (use Rust CLI demo mode)
+    python pipeline_orchestrator.py --demo
+    python pipeline_orchestrator.py --report-file saved_report.json
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
-import os
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,126 +37,48 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from report_pdf import generate_report_pdf
 
-RUST_URL = "http://localhost:3000"
-AI_URL = "http://localhost:5001"
-DASHBOARD_URL = "http://localhost:3001"
-PDF_OUTPUT = "reports/aegoria_final_report.pdf"
+REPO_DIR = Path(__file__).resolve().parent.parent
 
-# Path to Rust engine binary (relative to aegoria project root)
-RUST_BIN = None  # auto-detected
+
+def load_env_file(path: Path) -> None:
+    """read simple key=value lines into os.environ. real environment variables win."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip().strip("\"'")
+        if key and value:
+            os.environ.setdefault(key, value)
+
+
+load_env_file(REPO_DIR / ".env")
+
+RUST_URL = os.environ.get("AEGORIA_RUST_URL", "http://localhost:3000")
+AI_URL = os.environ.get("AEGORIA_AI_URL", "http://localhost:5001")
+DASHBOARD_URL = os.environ.get("AEGORIA_DASHBOARD_URL", "http://localhost:3001")
+INGEST_TOKEN = os.environ.get("AEGORIA_INGEST_TOKEN", "")
+PDF_OUTPUT = str(REPO_DIR / "reports" / "aegoria_final_report.pdf")
+
+# the orchestrator expects the repos to be checked out side by side
+RUST_DIR = REPO_DIR.parent / "aegoria-rust"
+RECON_KEYWORDS = ("nmap", "masscan", "hydra", "john", "hashcat", "nc", "ssh", "sudo", "powershell")
+
+
+class PipelineError(RuntimeError):
+    """raised when a required stage cannot continue."""
 
 
 def banner(msg: str) -> None:
-    print(f"\n{'='*60}")
-    print(f"  {msg}")
-    print(f"{'='*60}")
+    print(f"\n{'=' * 60}\n  {msg}\n{'=' * 60}")
 
 
-def find_rust_binary() -> str | None:
-    """Locate the aegoria-rust binary."""
-    base = Path(__file__).resolve().parent.parent.parent / "aegoria-rust"
-    for candidate in [
-        base / "target" / "release" / "aegoria-rust",
-        base / "target" / "debug" / "aegoria-rust",
-    ]:
-        if candidate.exists():
-            return str(candidate)
-    return None
-
-
-def run_rust_demo() -> dict | None:
-    """Run `aegoria-rust demo` CLI and capture the SecurityReport JSON."""
-    rust_bin = find_rust_binary()
-    if not rust_bin:
-        print("  WARNING: aegoria-rust binary not found")
-        return None
-
-    rust_dir = str(Path(rust_bin).parent.parent.parent)
-    print(f"  Running: {rust_bin} demo")
-    try:
-        result = subprocess.run(
-            [rust_bin, "demo"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            cwd=rust_dir,
-        )
-        stdout = result.stdout.strip()
-        if not stdout:
-            print(f"  WARNING: Demo produced no output. stderr: {result.stderr[:200]}")
-            return None
-
-        # The demo prints the banner first, then JSON. Find the JSON start.
-        json_start = stdout.find("{")
-        if json_start == -1:
-            print("  WARNING: No JSON found in demo output")
-            return None
-
-        report = json.loads(stdout[json_start:])
-        print(f"  Demo report: {report.get('events_processed', 0)} events, "
-              f"risk_score={report.get('risk_score', 0)}")
-        return report
-    except subprocess.TimeoutExpired:
-        print("  WARNING: Demo timed out")
-        return None
-    except json.JSONDecodeError as e:
-        print(f"  WARNING: Failed to parse demo JSON: {e}")
-        return None
-    except Exception as e:
-        print(f"  WARNING: Demo failed: {e}")
-        return None
-
-
-def step_scan(client: httpx.Client, rust_url: str) -> dict | None:
-    """Step 1: Trigger Rust engine scan."""
-    banner("STEP 1: Triggering Rust telemetry scan")
-    try:
-        resp = client.post(f"{rust_url}/scan", timeout=60.0)
-        resp.raise_for_status()
-        result = resp.json()
-        print(f"  Scan complete: {result.get('events_analyzed', 0)} events analyzed")
-        print(f"  Risk score: {result.get('risk_score', 'N/A')}")
-        print(f"  Risk level: {result.get('risk_level', 'N/A')}")
-        return result
-    except httpx.ConnectError:
-        print("  WARNING: Rust engine not reachable — will use demo mode")
-        return None
-    except httpx.HTTPError as e:
-        print(f"  WARNING: Scan failed: {e}")
-        return None
-
-
-def step_get_report(
-    client: httpx.Client, rust_url: str, scan_result: dict | None
-) -> dict:
-    """Step 2: Retrieve full SecurityReport. Falls back to demo mode."""
-    banner("STEP 2: Retrieving SecurityReport")
-
-    # Try the API first
-    try:
-        resp = client.get(f"{rust_url}/report", timeout=30.0)
-        resp.raise_for_status()
-        report = resp.json()
-        events = report.get("events_processed", 0)
-        print(f"  Report timestamp: {report.get('timestamp', 'N/A')}")
-        print(f"  Events processed: {events}")
-
-        if events > 0:
-            return report
-        print("  Report has 0 events — falling back to demo mode")
-    except httpx.HTTPError:
-        print("  Rust API unavailable — falling back to demo mode")
-
-    # Fallback: run demo CLI
-    demo_report = run_rust_demo()
-    if demo_report:
-        return demo_report
-
-    # Last resort: return the empty API report if we got one
-    print("  WARNING: Using empty report (no demo data available)")
-    return report if 'report' in dir() else {
+def empty_report() -> dict:
+    return {
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "system_health": "unknown",
+        "system_health": "healthy",
         "events_processed": 0,
         "risk_score": 0,
         "risk_level": "low",
@@ -167,117 +92,198 @@ def step_get_report(
     }
 
 
-def step_ai_analyze(client: httpx.Client, ai_url: str, report: dict) -> dict:
-    """Step 3: Send report to AI analysis service."""
-    banner("STEP 3: Running AI threat analysis")
+def preflight(client: httpx.Client, urls: dict[str, str]) -> dict[str, bool]:
+    banner("preflight: service health")
+    status = {}
+    for name, url in urls.items():
+        try:
+            ok = client.get(f"{url}/health", timeout=3.0).status_code == 200
+        except httpx.HTTPError:
+            ok = False
+        status[name] = ok
+        print(f"  {name:<10} {url:<28} {'up' if ok else 'down'}")
+    return status
+
+
+def find_rust_binary() -> Path | None:
+    suffix = ".exe" if os.name == "nt" else ""
+    for profile in ("release", "debug"):
+        candidate = RUST_DIR / "target" / profile / f"aegoria-rust{suffix}"
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def run_rust_demo() -> dict | None:
+    """run `aegoria-rust demo` and parse the report it prints on stdout."""
+    binary = find_rust_binary()
+    if binary is None:
+        print(f"  rust binary not found under {RUST_DIR / 'target'} (run `cargo build` first)")
+        return None
+
+    print(f"  running {binary.name} demo")
     try:
-        resp = client.post(f"{ai_url}/analyze", json=report, timeout=60.0)
+        result = subprocess.run(
+            [str(binary), "demo"], capture_output=True, text=True, timeout=60, cwd=RUST_DIR
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"  demo failed: {exc}")
+        return None
+
+    stdout = result.stdout.strip()
+    start = stdout.find("{")
+    if result.returncode != 0 or start == -1:
+        print(f"  demo produced no report. stderr: {result.stderr.strip()[:300]}")
+        return None
+    try:
+        # raw_decode stops at the end of the object, so any trailing output is ignored
+        report, _ = json.JSONDecoder().raw_decode(stdout[start:])
+    except json.JSONDecodeError as exc:
+        print(f"  could not parse demo json: {exc}")
+        return None
+    print(f"  demo report: {report.get('events_processed', 0)} events, risk {report.get('risk_score', 0)}")
+    return report
+
+
+def step_scan(client: httpx.Client, rust_url: str) -> None:
+    banner("step 1: rust telemetry scan")
+    try:
+        resp = client.post(f"{rust_url}/scan", timeout=60.0)
         resp.raise_for_status()
-        analysis = resp.json()
-        print(f"  AI Threat Score:  {analysis.get('ai_threat_score', 'N/A')}")
-        print(f"  Classification:   {analysis.get('ai_threat_classification', 'N/A')}")
-        print(f"  Confidence:       {analysis.get('confidence_score', 'N/A')}")
-        print(f"  MITRE Technique:  {analysis.get('primary_mitre_technique', 'N/A')}")
-        print(f"  Alerts fired:     {len(analysis.get('alerts', []))}")
-        return analysis
-    except httpx.ConnectError:
-        print("  ERROR: AI service not reachable at " + ai_url)
-        print("  Start with: uvicorn drift_detector.api_server:app --port 5000")
-        raise SystemExit(1)
-    except httpx.HTTPError as e:
-        print(f"  ERROR: AI analysis failed: {e}")
-        raise SystemExit(1)
+        result = resp.json()
+        print(f"  events analyzed: {result.get('events_analyzed', 0)}")
+        print(f"  risk: {result.get('risk_score', 'n/a')} ({result.get('risk_level', 'n/a')})")
+    except httpx.HTTPError as exc:
+        print(f"  scan unavailable ({exc.__class__.__name__}), demo data will be used")
+
+
+def step_get_report(client: httpx.Client, rust_url: str) -> dict:
+    banner("step 2: retrieve security report")
+    try:
+        resp = client.get(f"{rust_url}/report", timeout=30.0)
+        resp.raise_for_status()
+        report = resp.json()
+        if report.get("events_processed", 0) > 0:
+            print(f"  live report: {report['events_processed']} events")
+            return report
+        print("  live report is empty, falling back to demo data")
+    except httpx.HTTPError:
+        print("  rust api unavailable, falling back to demo data")
+
+    report = run_rust_demo()
+    if report:
+        return report
+    print("  no demo data available, continuing with an empty report")
+    return empty_report()
+
+
+def load_report_file(path: str) -> dict:
+    banner(f"step 2: load report from {path}")
+    try:
+        report = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PipelineError(f"cannot read report file: {exc}") from exc
+    if not isinstance(report, dict):
+        raise PipelineError("report file must contain a json object")
+    print(f"  {report.get('events_processed', 0)} events, risk {report.get('risk_score', 0)}")
+    return report
+
+
+def step_ai_analyze(client: httpx.Client, ai_url: str, report: dict) -> dict:
+    banner("step 3: ai threat analysis")
+    try:
+        resp = client.post(f"{ai_url}/analyze", json=report, timeout=120.0)
+        resp.raise_for_status()
+    except httpx.ConnectError as exc:
+        raise PipelineError(
+            f"ai service not reachable at {ai_url}. start it with: "
+            "python -m uvicorn drift_detector.api_server:app --port 5001"
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise PipelineError(f"ai analysis failed: {exc}") from exc
+
+    analysis = resp.json()
+    print(f"  threat score:   {analysis.get('ai_threat_score', 'n/a')}")
+    print(f"  classification: {analysis.get('ai_threat_classification', 'n/a')}")
+    print(f"  confidence:     {analysis.get('confidence_score', 'n/a')}")
+    print(f"  mitre:          {analysis.get('primary_mitre_technique', 'n/a')}")
+    print(f"  alerts:         {len(analysis.get('alerts', []))}")
+    return analysis
 
 
 def step_merge(rust_report: dict, ai_analysis: dict) -> dict:
-    """Step 4: Merge Rust report + AI analysis into combined report."""
-    banner("STEP 4: Merging Rust + AI results")
+    banner("step 4: merge rust + ai results")
+    events = (rust_report.get("attack_timeline") or {}).get("events", [])
 
-    # Extract summary fields from AI for the report
-    timeline = rust_report.get("attack_timeline", {})
-    timeline_events = timeline.get("events", [])
+    source_ips = Counter(ev["source_ip"] for ev in events if ev.get("source_ip"))
+    severities = Counter(str(ev.get("severity", "unknown")).lower() for ev in events)
+    processes: Counter[str] = Counter()
+    for ev in events:
+        words = set(str(ev.get("description", "")).lower().replace(".", " ").split())
+        processes.update(k for k in RECON_KEYWORDS if k in words)
 
-    # Compute top source IPs and processes from timeline
-    source_ips: dict[str, int] = {}
-    processes: dict[str, int] = {}
-    for ev in timeline_events:
-        ip = ev.get("source_ip")
-        if ip:
-            source_ips[ip] = source_ips.get(ip, 0) + 1
-        desc = ev.get("description", "")
-        # Extract process names from descriptions
-        for keyword in ["nmap", "ssh", "sudo", "bash", "powershell", "cmd"]:
-            if keyword in desc.lower():
-                processes[keyword] = processes.get(keyword, 0) + 1
-
-    # Build timeline summary
-    severity_counts: dict[str, int] = {}
-    for ev in timeline_events:
-        sev = str(ev.get("severity", "unknown")).lower()
-        severity_counts[sev] = severity_counts.get(sev, 0) + 1
-
+    now = datetime.now(timezone.utc)
     combined = {
-        "report_name": f"aegoria_report_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}",
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "report_name": f"aegoria_report_{now:%Y%m%d_%H%M%S}",
+        "generated_at": now.isoformat(),
         "status": "complete",
         "summary": (
-            f"Risk: {rust_report.get('risk_level', 'unknown')} "
-            f"(score {rust_report.get('risk_score', 0)}), "
-            f"AI: {ai_analysis.get('ai_threat_classification', 'unknown')} "
-            f"(score {ai_analysis.get('ai_threat_score', 0)})"
+            f"risk {rust_report.get('risk_level', 'unknown')} ({rust_report.get('risk_score', 0)}), "
+            f"ai {ai_analysis.get('ai_threat_classification', 'unknown')} "
+            f"({ai_analysis.get('ai_threat_score', 0)})"
         ),
         "risk_score": rust_report.get("risk_score", 0),
         "risk_level": rust_report.get("risk_level", "unknown"),
+        "system_health": rust_report.get("system_health", "unknown"),
+        "events_processed": rust_report.get("events_processed", 0),
         "detected_threats": rust_report.get("detected_threats", {}),
         "correlation_findings": rust_report.get("correlation_findings", []),
-        "attack_timeline": rust_report.get("attack_timeline", {}),
+        "attack_timeline": rust_report.get("attack_timeline", {"events": []}),
         "recommendations": rust_report.get("recommendations", []),
+        "threat_tags_summary": rust_report.get("threat_tags_summary", []),
         "ai_analysis": ai_analysis,
         "event_distribution": rust_report.get("event_distribution", {}),
         "pipeline_metrics": rust_report.get("pipeline_metrics", {}),
-        # Step 7 enrichment: summary fields for dashboard charts
-        "timeline_summary": severity_counts,
-        "top_source_ips": dict(sorted(source_ips.items(), key=lambda x: -x[1])[:10]),
+        "timeline_summary": dict(severities),
+        "top_source_ips": dict(source_ips.most_common(10)),
         "top_attack_vectors": ai_analysis.get("top_attack_vectors", []),
-        "most_common_processes": dict(sorted(processes.items(), key=lambda x: -x[1])[:10]),
+        "most_common_processes": dict(processes.most_common(10)),
     }
-    print(f"  Combined report: {combined['report_name']}")
-    print(f"  Timeline events: {len(timeline_events)}")
+    print(f"  {combined['report_name']}: {len(events)} timeline events")
     return combined
 
 
-def step_store_dashboard(
-    client: httpx.Client, dashboard_url: str, combined: dict
-) -> dict | None:
-    """Step 5: Store combined report in dashboard backend."""
-    banner("STEP 5: Storing report in dashboard")
+def step_store_dashboard(client: httpx.Client, dashboard_url: str, combined: dict) -> dict | None:
+    banner("step 5: store report in dashboard")
+    if not INGEST_TOKEN:
+        print("  aegoria_ingest_token is not set, the dashboard will reject the upload")
     try:
         resp = client.post(
-            f"{dashboard_url}/reports", json=combined, timeout=30.0
+            f"{dashboard_url}/reports",
+            json=combined,
+            headers={"x-aegoria-token": INGEST_TOKEN},
+            timeout=30.0,
         )
         resp.raise_for_status()
-        result = resp.json()
-        print(f"  Stored report ID: {result.get('id', 'N/A')}")
-        return result
     except httpx.ConnectError:
-        print("  WARNING: Dashboard backend not reachable at " + dashboard_url)
-        print("  (Report will still be saved as PDF)")
+        print(f"  dashboard not reachable at {dashboard_url}, the pdf is still generated")
         return None
-    except httpx.HTTPError as e:
-        print(f"  WARNING: Could not store in dashboard: {e}")
+    except httpx.HTTPStatusError as exc:
+        print(f"  dashboard refused the report ({exc.response.status_code}): {exc.response.text[:200]}")
+        return None
+    except httpx.HTTPError as exc:
+        print(f"  could not store report: {exc}")
         return None
 
+    stored = resp.json()
+    print(f"  stored report #{stored.get('id', '?')} "
+          f"({stored.get('logs_ingested', 0)} logs, {stored.get('alerts_ingested', 0)} alerts)")
+    return stored
 
-def step_generate_pdf(
-    rust_report: dict, ai_analysis: dict, output_path: str
-) -> str:
-    """Step 6: Generate PDF report."""
-    banner("STEP 6: Generating PDF report")
-    report_data = {
-        "rust_report": rust_report,
-        "ai_analysis": ai_analysis,
-    }
-    return generate_report_pdf(report_data, output_path)
+
+def step_generate_pdf(rust_report: dict, ai_analysis: dict, output_path: str) -> str:
+    banner("step 6: pdf report")
+    return generate_report_pdf({"rust_report": rust_report, "ai_analysis": ai_analysis}, output_path)
 
 
 def run_pipeline(
@@ -287,90 +293,79 @@ def run_pipeline(
     pdf_output: str = PDF_OUTPUT,
     skip_scan: bool = False,
     demo_mode: bool = False,
+    report_file: str | None = None,
 ) -> dict:
-    """Execute the full Aegoria pipeline."""
-    banner("AEGORIA PIPELINE ORCHESTRATOR")
-    print(f"  Rust engine:  {rust_url}")
-    print(f"  AI service:   {ai_url}")
-    print(f"  Dashboard:    {dashboard_url}")
-    print(f"  PDF output:   {pdf_output}")
-    if demo_mode:
-        print("  Mode:         DEMO (using testdata)")
+    """execute the full pipeline and return every intermediate result."""
+    banner("aegoria pipeline")
+    with httpx.Client() as client:
+        services = preflight(client, {"rust": rust_url, "ai": ai_url, "dashboard": dashboard_url})
+        if not services["ai"]:
+            raise PipelineError(f"ai service is down at {ai_url}, nothing to analyze with")
 
-    client = httpx.Client()
-
-    try:
-        # Step 1: Scan
-        scan_result = None
-        if not skip_scan and not demo_mode:
-            scan_result = step_scan(client, rust_url)
-
-        # Step 2: Get report (with demo fallback)
-        if demo_mode:
-            banner("STEP 2: Running Rust demo with testdata")
+        if report_file:
+            rust_report = load_report_file(report_file)
+        elif demo_mode:
+            banner("step 2: rust demo dataset")
             rust_report = run_rust_demo()
-            if not rust_report:
-                print("  ERROR: Demo mode failed — no testdata available")
-                raise SystemExit(1)
+            if rust_report is None:
+                raise PipelineError("demo mode needs a built rust binary (cargo build in aegoria-rust)")
         else:
-            rust_report = step_get_report(client, rust_url, scan_result)
+            if not skip_scan and services["rust"]:
+                step_scan(client, rust_url)
+            rust_report = step_get_report(client, rust_url)
 
-        # Step 3: AI analysis
         ai_analysis = step_ai_analyze(client, ai_url, rust_report)
-
-        # Step 4: Merge
         combined = step_merge(rust_report, ai_analysis)
-
-        # Step 5: Store in dashboard
         stored = step_store_dashboard(client, dashboard_url, combined)
 
-        # Step 6: PDF
-        pdf_path = step_generate_pdf(rust_report, ai_analysis, pdf_output)
+    pdf_path = step_generate_pdf(rust_report, ai_analysis, pdf_output)
 
-        # Final summary
-        banner("PIPELINE COMPLETE")
-        print(f"  Risk Score:      {rust_report.get('risk_score', 0)}")
-        print(f"  Risk Level:      {rust_report.get('risk_level', 'N/A')}")
-        print(f"  Events:          {rust_report.get('events_processed', 0)}")
-        print(f"  AI Threat Score: {ai_analysis.get('ai_threat_score', 'N/A')}")
-        print(f"  Classification:  {ai_analysis.get('ai_threat_classification', 'N/A')}")
-        print(f"  PDF Report:      {pdf_path}")
-        if stored:
-            print(f"  Dashboard ID:    {stored.get('id', 'N/A')}")
-        print()
+    banner("pipeline complete")
+    print(f"  risk:      {rust_report.get('risk_score', 0)} ({rust_report.get('risk_level', 'n/a')})")
+    print(f"  events:    {rust_report.get('events_processed', 0)}")
+    print(f"  ai:        {ai_analysis.get('ai_threat_classification', 'n/a')} "
+          f"({ai_analysis.get('ai_threat_score', 'n/a')})")
+    print(f"  dashboard: {'report #' + str(stored.get('id')) if stored else 'not stored'}")
+    print(f"  pdf:       {pdf_path}\n")
 
-        return {
-            "rust_report": rust_report,
-            "ai_analysis": ai_analysis,
-            "combined": combined,
-            "dashboard_result": stored,
-            "pdf_path": pdf_path,
-        }
-
-    finally:
-        client.close()
+    return {
+        "rust_report": rust_report,
+        "ai_analysis": ai_analysis,
+        "combined": combined,
+        "dashboard_result": stored,
+        "pdf_path": pdf_path,
+    }
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Aegoria Pipeline Orchestrator")
-    parser.add_argument("--rust-url", default=RUST_URL, help="Rust engine URL")
-    parser.add_argument("--ai-url", default=AI_URL, help="AI service URL")
-    parser.add_argument("--dashboard-url", default=DASHBOARD_URL, help="Dashboard URL")
-    parser.add_argument("--pdf-output", default=PDF_OUTPUT, help="PDF output path")
-    parser.add_argument("--skip-scan", action="store_true", help="Skip scan, use existing report")
-    parser.add_argument("--demo", action="store_true",
-                        help="Use Rust CLI demo mode with testdata (no live logs needed)")
-    args = parser.parse_args()
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="aegoria pipeline orchestrator")
+    parser.add_argument("--rust-url", default=RUST_URL)
+    parser.add_argument("--ai-url", default=AI_URL)
+    parser.add_argument("--dashboard-url", default=DASHBOARD_URL)
+    parser.add_argument("--pdf-output", default=PDF_OUTPUT)
+    parser.add_argument("--skip-scan", action="store_true", help="read the last report without scanning")
+    parser.add_argument("--demo", action="store_true", help="use the rust demo dataset")
+    parser.add_argument("--report-file", help="analyze a saved rust report instead of calling the engine")
+    return parser
 
-    run_pipeline(
-        rust_url=args.rust_url,
-        ai_url=args.ai_url,
-        dashboard_url=args.dashboard_url,
-        pdf_output=args.pdf_output,
-        skip_scan=args.skip_scan,
-        demo_mode=args.demo,
-    )
+
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        run_pipeline(
+            rust_url=args.rust_url,
+            ai_url=args.ai_url,
+            dashboard_url=args.dashboard_url,
+            pdf_output=args.pdf_output,
+            skip_scan=args.skip_scan,
+            demo_mode=args.demo,
+            report_file=args.report_file,
+        )
+    except PipelineError as exc:
+        print(f"\n  pipeline stopped: {exc}\n")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

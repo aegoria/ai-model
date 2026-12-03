@@ -1,21 +1,21 @@
 """
 detectors/process.py
 --------------------
-Process creation and command-line anomaly detector.
+process creation and command-line anomaly detector.
 
-Model  : TF-IDF (character n-gram) → Isolation Forest
-Why    : Treats command-line strings as documents; character n-grams capture
-         obfuscated/encoded payloads and novel LOLBin patterns without needing
-         labelled data.  Combined with hand-crafted numeric features for
-         fast low-FP detection of known-bad patterns.
+model  : tf-idf (character n-gram) → isolation forest
+why    : treats command-line strings as documents; character n-grams capture
+         obfuscated/encoded payloads and novel lolbin patterns without needing
+         labelled data.  combined with hand-crafted numeric features for
+         fast low-fp detection of known-bad patterns.
 
-Drift signals targeted
+drift signals targeted
 ----------------------
-  - Novel command-line structures never seen in baseline
-  - Encoded payloads (-enc, base64 blobs)
-  - Suspicious parent→child process chains (e.g. Office → PowerShell)
-  - Unusual process path depth or entropy
-  - LOLBin abuse (certutil, mshta, regsvr32, …)
+  - novel command-line structures never seen in baseline
+  - encoded payloads (-enc, base64 blobs)
+  - suspicious parent→child process chains (e.g. office → powershell)
+  - unusual process path depth or entropy
+  - lolbin abuse (certutil, mshta, regsvr32, …)
 """
 
 import numpy as np
@@ -30,18 +30,18 @@ from .base import BaseDetector
 
 class ProcessDetector(BaseDetector):
     """
-    Hybrid TF-IDF + numeric feature Isolation Forest for command-line drift.
+    hybrid tf-idf + numeric feature isolation forest for command-line drift.
 
-    Parameters
+    parameters
     ----------
     contamination : float
-        Expected anomaly fraction.
+        expected anomaly fraction.
     ngram_range   : tuple
-        Character n-gram range for TF-IDF.  (2,4) captures subword patterns.
+        character n-gram range for tf-idf.  (2,4) captures subword patterns.
     max_features  : int
-        Vocabulary size cap for TF-IDF.
+        vocabulary size cap for tf-idf.
     n_estimators  : int
-        Isolation Forest tree count.
+        isolation forest tree count.
     """
 
     NUMERIC_COLS = [
@@ -81,7 +81,7 @@ class ProcessDetector(BaseDetector):
         )
 
     # ------------------------------------------------------------------
-    # Internals
+    # internals
     # ------------------------------------------------------------------
 
     def _get_cmdlines(self, features: pd.DataFrame) -> list[str]:
@@ -105,11 +105,11 @@ class ProcessDetector(BaseDetector):
             tfidf_mat = self._tfidf.transform(cmdlines)
             numeric   = self._scaler.transform(numeric)
 
-        # Combine sparse TF-IDF with dense numeric block
+        # combine sparse tf-idf with dense numeric block
         return hstack([tfidf_mat, csr_matrix(numeric)])
 
     # ------------------------------------------------------------------
-    # Public API
+    # public api
     # ------------------------------------------------------------------
 
     def fit(self, features: pd.DataFrame) -> "ProcessDetector":
@@ -117,7 +117,7 @@ class ProcessDetector(BaseDetector):
         non_empty = [c for c in cmdlines if c.strip()]
 
         if len(non_empty) < 5:
-            # No usable command lines — fall back to numeric-only mode
+            # no usable command lines - fall back to numeric-only mode
             print(f"  [{self.name}] no command-line data; using numeric-only mode")
             self._tfidf_available = False
             numeric = self._get_numeric(features)

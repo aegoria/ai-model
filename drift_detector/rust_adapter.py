@@ -1,19 +1,19 @@
 """
 rust_adapter.py
 ---------------
-Converts Rust SecurityReport telemetry events into the format
-expected by the ai-model's UnifiedEngine.process_event().
+converts rust `SecurityReport` telemetry events into the format
+expected by the ai-model's `UnifiedEngine.process_event()`.
 
-The Rust engine outputs Linux/macOS-style telemetry events with fields like:
+the rust engine outputs linux/macos-style telemetry events with fields like:
   event_type, username, process_name, source_ip, severity, mitre_technique
 
-The ai-model expects Windows Event Log-style fields:
-  event_id, SubjectUserName, NewProcessName, CommandLine, Channel, etc.
+the ai-model expects windows event log-style fields:
+  event_id, `SubjectUserName`, `NewProcessName`, `CommandLine`, channel, etc.
 """
 
 from __future__ import annotations
 
-# Rust event_type → Windows event_id mapping
+# rust event_type → windows event_id mapping
 EVENT_TYPE_MAP = {
     "authentication":       4625,   # failed login by default
     "processexecution":     4688,   # new process
@@ -23,7 +23,7 @@ EVENT_TYPE_MAP = {
     "systemevent":          7045,   # service install
 }
 
-# Description keyword → more specific event classification
+# description keyword → more specific event classification
 DESCRIPTION_EVENT_MAP = {
     "failed login":         4625,   # credential_access
     "failed password":      4625,   # credential_access
@@ -46,7 +46,7 @@ DESCRIPTION_EVENT_MAP = {
     "systemctl":            7045,
 }
 
-# Severity → Windows Level mapping
+# severity → windows level mapping
 SEVERITY_MAP = {
     "info":     "0",
     "low":      "0",
@@ -55,7 +55,7 @@ SEVERITY_MAP = {
     "critical": "4",
 }
 
-# Description keywords → MITRE technique
+# description keywords → mitre technique
 DESCRIPTION_MITRE_MAP = {
     "brute":            "T1110",
     "failed login":     "T1110",
@@ -76,7 +76,7 @@ DESCRIPTION_MITRE_MAP = {
     "audit log":        "T1070.001",
 }
 
-# Classification keywords → threat type
+# classification keywords → threat type
 DESCRIPTION_CLASSIFICATION_MAP = {
     "failed login":     "brute_force_attack",
     "failed password":  "brute_force_attack",
@@ -98,8 +98,8 @@ DESCRIPTION_CLASSIFICATION_MAP = {
 
 
 def map_event_type(rust_event_type: str, description: str = "") -> int:
-    """Map Rust EventType enum string to Windows event_id.
-    Uses description keywords for more specific mapping.
+    """map rust `EventType` enum string to windows event_id.
+    uses description keywords for more specific mapping.
     """
     desc_lower = description.lower()
     for keyword, event_id in DESCRIPTION_EVENT_MAP.items():
@@ -111,7 +111,7 @@ def map_event_type(rust_event_type: str, description: str = "") -> int:
 
 
 def map_user_fields(event: dict) -> dict:
-    """Extract and map user-related fields."""
+    """extract and map user-related fields."""
     username = event.get("username") or "SYSTEM"
     return {
         "SubjectUserName": username,
@@ -120,10 +120,10 @@ def map_user_fields(event: dict) -> dict:
 
 
 def map_process_fields(event: dict) -> dict:
-    """Extract and map process-related fields."""
+    """extract and map process-related fields."""
     proc = event.get("process_name") or ""
     desc = event.get("description", "")
-    # Try to extract process from description
+    # try to extract process from description
     if not proc and desc:
         for keyword in ["nmap", "ssh", "sshd", "sudo", "bash", "powershell",
                          "cmd.exe", "nc", "curl", "wget", "python"]:
@@ -138,7 +138,7 @@ def map_process_fields(event: dict) -> dict:
 
 
 def infer_mitre_technique(event: dict) -> str | None:
-    """Infer MITRE technique from event description and type."""
+    """infer mitre technique from event description and type."""
     if event.get("mitre_technique"):
         return event["mitre_technique"]
     desc = (event.get("description") or "").lower()
@@ -149,7 +149,7 @@ def infer_mitre_technique(event: dict) -> str | None:
 
 
 def infer_classification(event: dict) -> str | None:
-    """Infer threat classification from event description."""
+    """infer threat classification from event description."""
     desc = (event.get("description") or "").lower()
     for keyword, classification in DESCRIPTION_CLASSIFICATION_MAP.items():
         if keyword in desc:
@@ -159,14 +159,14 @@ def infer_classification(event: dict) -> str | None:
 
 def convert_timeline_event(event: dict) -> dict:
     """
-    Convert a single Rust AttackTimeline event into ai-model format.
+    convert a single rust `AttackTimeline` event into ai-model format.
 
-    Input (Rust TimelineEvent):
+    input (rust `TimelineEvent`):
         timestamp, event_type, description, severity, source_ip, username
 
-    Output (ai-model event):
-        event_id, timestamp, SubjectUserName, NewProcessName, CommandLine,
-        computer, Channel, Level, message, IpAddress
+    output (ai-model event):
+        event_id, timestamp, `SubjectUserName`, `NewProcessName`, `CommandLine`,
+        computer, channel, level, message, `IpAddress`
     """
     event_type_str = event.get("event_type", "systemevent")
     description = event.get("description", "")
@@ -188,7 +188,7 @@ def convert_timeline_event(event: dict) -> dict:
         ),
         "message":          description,
         "IpAddress":        event.get("source_ip") or "",
-        # Enrichment metadata
+        # enrichment metadata
         "_mitre_technique":    infer_mitre_technique(event),
         "_classification":     infer_classification(event),
         "_original_severity":  event.get("severity", ""),
@@ -198,18 +198,18 @@ def convert_timeline_event(event: dict) -> dict:
 
 def convert_report_events(security_report: dict) -> list[dict]:
     """
-    Extract timeline events from a Rust SecurityReport and convert them all.
-    Falls back to building synthetic events from detected_threats if no timeline.
+    extract timeline events from a rust `SecurityReport` and convert them all.
+    falls back to building synthetic events from detected_threats if no timeline.
     """
     events = []
 
-    # Primary source: attack_timeline.events
+    # primary source: attack_timeline.events
     timeline = security_report.get("attack_timeline", {})
     timeline_events = timeline.get("events", [])
     for te in timeline_events:
         events.append(convert_timeline_event(te))
 
-    # If no timeline events, build synthetic events from detected_threats
+    # if no timeline events, build synthetic events from detected_threats
     if not events:
         threats = security_report.get("detected_threats", {})
         ts = security_report.get("timestamp", "")

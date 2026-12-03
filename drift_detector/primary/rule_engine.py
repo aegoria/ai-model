@@ -1,36 +1,36 @@
 """
 primary/rule_engine.py
 ----------------------
-Deterministic rule layer that runs alongside the online ML scorer.
+deterministic rule layer that runs alongside the online ml scorer.
 
-Why rules alongside ML?
+why rules alongside ml?
 -----------------------
-  • Rules fire immediately with zero warmup — day-one protection
-  • Known-bad patterns (e.g. mimikatz on cmdline) should ALWAYS alert,
+  • rules fire immediately with zero warmup - day-one protection
+  • known-bad patterns (e.g. mimikatz on cmdline) should always alert,
     regardless of what the model thinks
-  • Rules are interpretable: analysts know exactly why an alert fired
-  • Rules add a guaranteed score floor that the ML can only increase, not lower
+  • rules are interpretable: analysts know exactly why an alert fired
+  • rules add a guaranteed score floor that the ml can only increase, not lower
 
-Each rule maps to a MITRE ATT&CK technique so alerts are directly
+each rule maps to a mitre att&ck technique so alerts are directly
 actionable by security teams.
 
-Rule structure
+rule structure
 --------------
   name        : human-readable rule name
-  technique   : MITRE ATT&CK ID (e.g. T1059.001)
-  tactic      : ATT&CK tactic name
-  severity    : base severity if rule fires (LOW / MEDIUM / HIGH / CRITICAL)
-  score_floor : minimum anomaly score when this rule fires [0–1]
-  match()     : callable that returns True/False given a raw event dict
+  technique   : mitre att&ck id (e.g. t1059.001)
+  tactic      : att&ck tactic name
+  severity    : base severity if rule fires (low / medium / high / critical)
+  score_floor : minimum anomaly score when this rule fires [0-1]
+  match()     : callable that returns true/false given a raw event dict
 
-Rule evaluation
+rule evaluation
 ---------------
-All rules are evaluated for every event.  The result is:
-  • List of fired rules (may be empty)
+all rules are evaluated for every event.  the result is:
+  • list of fired rules (may be empty)
   • rule_score   : max score_floor across all fired rules
   • rule_details : list of dicts with name/technique/tactic/severity
 
-The rule_score is combined with the ML score in the unified engine.
+the rule_score is combined with the ml score in the unified engine.
 """
 
 from __future__ import annotations
@@ -41,15 +41,15 @@ from typing import Callable
 
 
 # ---------------------------------------------------------------------------
-# Rule definition
+# rule definition
 # ---------------------------------------------------------------------------
 
 @dataclass
 class Rule:
     name:        str
-    technique:   str              # MITRE ATT&CK technique ID
-    tactic:      str              # ATT&CK tactic
-    severity:    str              # LOW / MEDIUM / HIGH / CRITICAL
+    technique:   str              # mitre att&ck technique id
+    tactic:      str              # att&ck tactic
+    severity:    str              # low / medium / high / critical
     score_floor: float            # guaranteed anomaly score minimum
     description: str
     match:       Callable[[dict], bool] = field(repr=False)
@@ -72,7 +72,7 @@ class Rule:
 
 
 # ---------------------------------------------------------------------------
-# Rule helpers
+# rule helpers
 # ---------------------------------------------------------------------------
 
 def _cmd(event: dict) -> str:
@@ -101,12 +101,12 @@ def _re_search(pattern: str, s: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Rule catalog (aligned to MITRE ATT&CK)
+# rule catalog (aligned to mitre att&ck)
 # ---------------------------------------------------------------------------
 
 RULES: list[Rule] = [
 
-    # ── Execution ──────────────────────────────────────────────────────────
+    # ── execution ──────────────────────────────────────────────────────────
 
     Rule(
         name        = "PowerShell Encoded Command",
@@ -127,7 +127,7 @@ RULES: list[Rule] = [
         tactic      = "Execution",
         severity    = "HIGH",
         score_floor = 0.80,
-        description = "PowerShell downloading content via WebClient or Invoke-WebRequest — classic malware staging.",
+        description = "PowerShell downloading content via WebClient or Invoke-WebRequest - classic malware staging.",
         match       = lambda e: (
             _contains(_cmd(e), "powershell") and
             _re_search(r"downloadstring|invoke-webrequest|wget\b|curl\b|webclient", _cmd(e))
@@ -140,7 +140,7 @@ RULES: list[Rule] = [
         tactic      = "Defense Evasion",
         severity    = "HIGH",
         score_floor = 0.78,
-        description = "MSHTA (Microsoft HTML Application Host) used to execute scripts — common LOLBin abuse.",
+        description = "MSHTA (Microsoft HTML Application Host) used to execute scripts - common LOLBin abuse.",
         match       = lambda e: _contains(_proc(e), "mshta.exe"),
     ),
 
@@ -150,7 +150,7 @@ RULES: list[Rule] = [
         tactic      = "Defense Evasion",
         severity    = "HIGH",
         score_floor = 0.75,
-        description = "Certutil used for decoding/downloading — common technique to bypass security tools.",
+        description = "Certutil used for decoding/downloading - common technique to bypass security tools.",
         match       = lambda e: (
             _contains(_proc(e), "certutil") and
             _re_search(r"-decode|-urlcache|-f\b|download", _cmd(e))
@@ -163,7 +163,7 @@ RULES: list[Rule] = [
         tactic      = "Defense Evasion",
         severity    = "HIGH",
         score_floor = 0.75,
-        description = "Regsvr32 with /s /n /u flags — classic Squiblydoo technique for AppLocker bypass.",
+        description = "Regsvr32 with /s /n /u flags - classic Squiblydoo technique for AppLocker bypass.",
         match       = lambda e: (
             _contains(_proc(e), "regsvr32") and
             _re_search(r"/s.*(/n|/u)|scrobj", _cmd(e))
@@ -176,7 +176,7 @@ RULES: list[Rule] = [
         tactic      = "Defense Evasion",
         severity    = "MEDIUM",
         score_floor = 0.65,
-        description = "Rundll32 executing non-standard DLL paths — potential LOLBin abuse.",
+        description = "Rundll32 executing non-standard DLL paths - potential LOLBin abuse.",
         match       = lambda e: (
             _contains(_proc(e), "rundll32") and
             not _re_search(r"\\windows\\system32\\", _cmd(e))
@@ -189,14 +189,14 @@ RULES: list[Rule] = [
         tactic      = "Execution",
         severity    = "HIGH",
         score_floor = 0.72,
-        description = "WMIC used to create processes remotely — lateral movement indicator.",
+        description = "WMIC used to create processes remotely - lateral movement indicator.",
         match       = lambda e: (
             _contains(_proc(e), "wmic") and
             _re_search(r"process\s+call\s+create|/node:", _cmd(e))
         ),
     ),
 
-    # ── Persistence ────────────────────────────────────────────────────────
+    # ── persistence ────────────────────────────────────────────────────────
 
     Rule(
         name        = "Scheduled Task Creation",
@@ -204,7 +204,7 @@ RULES: list[Rule] = [
         tactic      = "Persistence",
         severity    = "MEDIUM",
         score_floor = 0.60,
-        description = "Schtasks used to create or modify scheduled tasks — common persistence mechanism.",
+        description = "Schtasks used to create or modify scheduled tasks - common persistence mechanism.",
         match       = lambda e: (
             _contains(_proc(e), "schtasks") and
             _re_search(r"/create|/change", _cmd(e))
@@ -217,7 +217,7 @@ RULES: list[Rule] = [
         tactic      = "Persistence",
         severity    = "HIGH",
         score_floor = 0.82,
-        description = "SC.exe modifying service binary path — used in T1543.003 Service Hijacking.",
+        description = "SC.exe modifying service binary path - used in T1543.003 Service Hijacking.",
         match       = lambda e: (
             _contains(_proc(e), "sc.exe") and
             _re_search(r"config.*binpath", _cmd(e))
@@ -232,14 +232,14 @@ RULES: list[Rule] = [
         score_floor = 0.60,
         description = "Registry modification to Run/RunOnce keys for autostart persistence.",
         match       = lambda e: (
-            _eid(e) == 13 and   # Sysmon registry value set
+            _eid(e) == 13 and   # sysmon registry value set
             _re_search(r"\\software\\microsoft\\windows\\currentversion\\run", 
                        str(event.get("TargetObject", "") or "").lower()
                        if (event := e) else "")
         ),
     ),
 
-    # ── Privilege Escalation ───────────────────────────────────────────────
+    # ── privilege escalation ───────────────────────────────────────────────
 
     Rule(
         name        = "Special Privilege Logon",
@@ -257,11 +257,11 @@ RULES: list[Rule] = [
         tactic      = "Lateral Movement",
         severity    = "HIGH",
         score_floor = 0.70,
-        description = "Logon using explicit credentials (Event 4648) — pass-the-hash or credential theft indicator.",
+        description = "Logon using explicit credentials (Event 4648) - pass-the-hash or credential theft indicator.",
         match       = lambda e: _eid(e) == 4648,
     ),
 
-    # ── Credential Access ──────────────────────────────────────────────────
+    # ── credential access ──────────────────────────────────────────────────
 
     Rule(
         name        = "LSASS Access Attempt",
@@ -269,7 +269,7 @@ RULES: list[Rule] = [
         tactic      = "Credential Access",
         severity    = "CRITICAL",
         score_floor = 0.92,
-        description = "Process accessing lsass.exe — credential dumping indicator (Mimikatz, procdump, etc.).",
+        description = "Process accessing lsass.exe - credential dumping indicator (Mimikatz, procdump, etc.).",
         match       = lambda e: (
             _re_search(r"lsass", _cmd(e) + _proc(e)) and
             not _re_search(r"antivirus|defender|protection", _proc(_parent(e) if False else e))
@@ -282,7 +282,7 @@ RULES: list[Rule] = [
         tactic      = "Credential Access",
         severity    = "CRITICAL",
         score_floor = 0.97,
-        description = "Mimikatz-related keyword detected in command line — credential dumping tool.",
+        description = "Mimikatz-related keyword detected in command line - credential dumping tool.",
         match       = lambda e: _re_search(r"mimikatz|sekurlsa|lsadump|kerberos::pt", _cmd(e)),
     ),
 
@@ -292,11 +292,11 @@ RULES: list[Rule] = [
         tactic      = "Credential Access",
         severity    = "HIGH",
         score_floor = 0.78,
-        description = "Failed authentication event — monitor for burst patterns.",
+        description = "Failed authentication event - monitor for burst patterns.",
         match       = lambda e: _eid(e) in {4625, 4771},
     ),
 
-    # ── Discovery ─────────────────────────────────────────────────────────
+    # ── discovery ─────────────────────────────────────────────────────────
 
     Rule(
         name        = "Net User/Group Enumeration",
@@ -304,7 +304,7 @@ RULES: list[Rule] = [
         tactic      = "Discovery",
         severity    = "MEDIUM",
         score_floor = 0.62,
-        description = "Net.exe used to enumerate users or groups — account discovery.",
+        description = "Net.exe used to enumerate users or groups - account discovery.",
         match       = lambda e: _re_search(r"net\s+(user|group|localgroup|accounts)", _cmd(e)),
     ),
 
@@ -314,11 +314,11 @@ RULES: list[Rule] = [
         tactic      = "Defense Evasion",
         severity    = "CRITICAL",
         score_floor = 0.95,
-        description = "Security audit log cleared (Event 1102) — attacker covering tracks.",
+        description = "Security audit log cleared (Event 1102) - attacker covering tracks.",
         match       = lambda e: _eid(e) == 1102,
     ),
 
-    # ── Lateral Movement ──────────────────────────────────────────────────
+    # ── lateral movement ──────────────────────────────────────────────────
 
     Rule(
         name        = "Network Share Access",
@@ -326,7 +326,7 @@ RULES: list[Rule] = [
         tactic      = "Lateral Movement",
         severity    = "MEDIUM",
         score_floor = 0.55,
-        description = "Network share accessed (Event 5140) — possible lateral movement.",
+        description = "Network share accessed (Event 5140) - possible lateral movement.",
         match       = lambda e: _eid(e) == 5140,
     ),
 
@@ -336,14 +336,14 @@ RULES: list[Rule] = [
         tactic      = "Initial Access",
         severity    = "CRITICAL",
         score_floor = 0.90,
-        description = "Office application spawning cmd.exe or PowerShell — macro-based attack indicator.",
+        description = "Office application spawning cmd.exe or PowerShell - macro-based attack indicator.",
         match       = lambda e: (
             _re_search(r"winword|excel|powerpnt|outlook", _parent(e)) and
             _re_search(r"cmd\.exe|powershell|wscript|cscript", _proc(e))
         ),
     ),
 
-    # ── Exfiltration ──────────────────────────────────────────────────────
+    # ── exfiltration ──────────────────────────────────────────────────────
 
     Rule(
         name        = "BITSAdmin Transfer",
@@ -351,7 +351,7 @@ RULES: list[Rule] = [
         tactic      = "Defense Evasion",
         severity    = "HIGH",
         score_floor = 0.75,
-        description = "BITSAdmin used to transfer files — abused for C2 communication and exfiltration.",
+        description = "BITSAdmin used to transfer files - abused for C2 communication and exfiltration.",
         match       = lambda e: (
             _contains(_proc(e), "bitsadmin") and
             _re_search(r"/transfer|/addfile|/create", _cmd(e))
@@ -361,16 +361,16 @@ RULES: list[Rule] = [
 
 
 # ---------------------------------------------------------------------------
-# RuleEngine
+# `RuleEngine`
 # ---------------------------------------------------------------------------
 
 class RuleEngine:
     """
-    Evaluates all rules against a single event.
+    evaluates all rules against a single event.
 
-    Parameters
+    parameters
     ----------
-    rules : list of Rule objects (defaults to the built-in catalog)
+    rules : list of rule objects (defaults to the built-in catalog)
     """
 
     def __init__(self, rules: list[Rule] | None = None):
@@ -378,13 +378,13 @@ class RuleEngine:
 
     def evaluate(self, event: dict) -> dict:
         """
-        Evaluate all rules against an event.
+        evaluate all rules against an event.
 
-        Returns
+        returns
         -------
         dict with:
-            rule_score      float [0–1]  — max score_floor of fired rules
-            fired_rules     list[dict]   — details of each fired rule
+            rule_score      float [0-1]  - max score_floor of fired rules
+            fired_rules     list[dict]   - details of each fired rule
             rule_count      int
             highest_severity str
         """
@@ -412,7 +412,7 @@ class RuleEngine:
         }
 
     def add_rule(self, rule: Rule) -> None:
-        """Add a custom rule to the engine."""
+        """add a custom rule to the engine."""
         self.rules.append(rule)
 
     def rule_names(self) -> list[str]:

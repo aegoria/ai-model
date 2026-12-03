@@ -1,9 +1,9 @@
 """
 report_pdf.py
 -------------
-Generates a professional PDF security report from the combined Rust + AI analysis.
+generates a professional pdf security report from the combined rust + ai analysis.
 
-Usage:
+usage:
     from report_pdf import generate_report_pdf
     generate_report_pdf(combined_report, "reports/aegoria_final_report.pdf")
 """
@@ -62,16 +62,16 @@ def _make_table(data: list, col_widths: list, header_color=BLUE) -> Table:
 
 def generate_report_pdf(report: dict, output_path: str) -> str:
     """
-    Generate a professional PDF report from combined Rust + AI analysis data.
+    generate a professional pdf report from combined rust + ai analysis data.
 
-    Parameters
+    parameters
     ----------
     report : dict with keys:
-        rust_report: the original SecurityReport from aegoria-rust
-        ai_analysis: the AI enrichment result
-    output_path : where to save the PDF
+        rust_report: the original `SecurityReport` from aegoria-rust
+        ai_analysis: the ai enrichment result
+    output_path : where to save the pdf
 
-    Returns the absolute path to the generated PDF.
+    returns the absolute path to the generated pdf.
     """
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
@@ -113,7 +113,7 @@ def generate_report_pdf(report: dict, output_path: str) -> str:
     elements = []
 
     # ═══════════════════════════════════════════════════════════════
-    # HEADER
+    # header
     # ═══════════════════════════════════════════════════════════════
     elements.append(Paragraph("AEGORIA", styles["ReportTitle"]))
     elements.append(Paragraph("Security Intelligence Report", styles["Body"]))
@@ -128,7 +128,7 @@ def generate_report_pdf(report: dict, output_path: str) -> str:
     elements.append(Spacer(1, 10))
 
     # ═══════════════════════════════════════════════════════════════
-    # 1. SYSTEM OVERVIEW
+    # 1. system overview
     # ═══════════════════════════════════════════════════════════════
     elements.append(Paragraph("1. System Overview", styles["Section"]))
 
@@ -153,7 +153,7 @@ def generate_report_pdf(report: dict, output_path: str) -> str:
     elements.append(Spacer(1, 12))
 
     # ═══════════════════════════════════════════════════════════════
-    # 2. RISK SCORE SUMMARY
+    # 2. risk score summary
     # ═══════════════════════════════════════════════════════════════
     elements.append(Paragraph("2. Risk Score Summary", styles["Section"]))
 
@@ -173,11 +173,11 @@ def generate_report_pdf(report: dict, output_path: str) -> str:
     elements.append(Spacer(1, 12))
 
     # ═══════════════════════════════════════════════════════════════
-    # 3. THREAT INTELLIGENCE
+    # 3. threat intelligence
     # ═══════════════════════════════════════════════════════════════
     elements.append(Paragraph("3. Threat Intelligence", styles["Section"]))
 
-    # AI Explanation
+    # ai explanation
     explanation = ai.get("explanation", "")
     if explanation:
         elements.append(Paragraph(explanation, styles["Body"]))
@@ -198,7 +198,7 @@ def generate_report_pdf(report: dict, output_path: str) -> str:
     else:
         elements.append(Paragraph("No specific threats detected in this scan.", styles["Body"]))
 
-    # Top alerts
+    # top alerts
     ai_alerts = ai.get("alerts", [])
     if ai_alerts:
         elements.append(Spacer(1, 8))
@@ -219,7 +219,7 @@ def generate_report_pdf(report: dict, output_path: str) -> str:
     elements.append(Spacer(1, 12))
 
     # ═══════════════════════════════════════════════════════════════
-    # 4. ATTACK TIMELINE
+    # 4. attack timeline
     # ═══════════════════════════════════════════════════════════════
     elements.append(Paragraph("4. Attack Timeline", styles["Section"]))
     timeline = rust.get("attack_timeline", {})
@@ -255,7 +255,7 @@ def generate_report_pdf(report: dict, output_path: str) -> str:
     elements.append(Spacer(1, 12))
 
     # ═══════════════════════════════════════════════════════════════
-    # 5. EVENT DISTRIBUTION
+    # 5. event distribution
     # ═══════════════════════════════════════════════════════════════
     dist = rust.get("event_distribution", {})
     if dist:
@@ -272,7 +272,7 @@ def generate_report_pdf(report: dict, output_path: str) -> str:
         elements.append(Spacer(1, 12))
 
     # ═══════════════════════════════════════════════════════════════
-    # 6. CORRELATION FINDINGS
+    # 6. correlation findings
     # ═══════════════════════════════════════════════════════════════
     findings = rust.get("correlation_findings", [])
     if findings:
@@ -282,7 +282,7 @@ def generate_report_pdf(report: dict, output_path: str) -> str:
         elements.append(Spacer(1, 12))
 
     # ═══════════════════════════════════════════════════════════════
-    # 7. SECURITY RECOMMENDATIONS
+    # 7. security recommendations
     # ═══════════════════════════════════════════════════════════════
     elements.append(Paragraph("7. Security Recommendations", styles["Section"]))
     recs = list(rust.get("recommendations", []))
@@ -299,7 +299,7 @@ def generate_report_pdf(report: dict, output_path: str) -> str:
     elements.append(Spacer(1, 16))
 
     # ═══════════════════════════════════════════════════════════════
-    # FOOTER
+    # footer
     # ═══════════════════════════════════════════════════════════════
     elements.append(HRFlowable(width="100%", thickness=1, color=colors.HexColor("#cbd5e1")))
     elements.append(Spacer(1, 4))
@@ -310,7 +310,7 @@ def generate_report_pdf(report: dict, output_path: str) -> str:
                         textColor=colors.HexColor("#94a3b8")),
     ))
 
-    # Build
+    # build
     doc.build(elements)
     abs_path = os.path.abspath(output_path)
     print(f"  PDF report saved -> {abs_path}")

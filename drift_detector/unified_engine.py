@@ -1,66 +1,66 @@
 """
 unified_engine.py
 -----------------
-Orchestrates both models on their correct schedules:
+orchestrates both models on their correct schedules:
 
-  PRIMARY MODEL  — runs every day
-  ├── Scores each incoming event in real time (ML + rule engine)
-  ├── Records daily canary scores (model health check)
-  ├── Records daily score distribution (for secondary to inspect)
-  └── Saves scoring output to CSV
+  primary model  - runs every day
+  ├── scores each incoming event in real time (ml + rule engine)
+  ├── records daily canary scores (model health check)
+  ├── records daily score distribution (for secondary to inspect)
+  └── saves scoring output to csv
 
-  SECONDARY MODEL — runs every Sunday (once per week)
-  ├── Reads 7 days of canary ledger and score distribution ledger
-  ├── Runs four-test poison audit against the primary
-  ├── If SUSPICIOUS or POISONED  → freezes primary model learning
-  ├── If POISONED               → rolls back primary to pre-attack snapshot
-  └── If CLEAN                  → takes a fresh weekly snapshot + unfreezes
+  secondary model - runs every sunday (once per week)
+  ├── reads 7 days of canary ledger and score distribution ledger
+  ├── runs four-test poison audit against the primary
+  ├── if suspicious or poisoned  → freezes primary model learning
+  ├── if poisoned               → rolls back primary to pre-attack snapshot
+  └── if clean                  → takes a fresh weekly snapshot + unfreezes
 
-The secondary model's role is NOT to detect threats in logs.
-Its role is to detect whether the PRIMARY model has been compromised.
+the secondary model's role is not to detect threats in logs.
+its role is to detect whether the primary model has been compromised.
 
-Data flow
+data flow
 ---------
 
-  Monday–Saturday (daily)
+  monday-saturday (daily)
   ─────────────────────────────────────────────────────────────
-  logs → [Primary: RealtimeScorer + RuleEngine] → scored_events.csv
+  logs → [primary: `RealtimeScorer` + `RuleEngine`] → scored_events.csv
                     │
                     ├─ alerts.jsonl   (real-time threat alerts)
                     ├─ canary_ledger  (daily health snapshot)
                     └─ score_ledger   (daily score distribution)
 
-  Sunday (weekly)
+  sunday (weekly)
   ─────────────────────────────────────────────────────────────
   canary_ledger + score_ledger + model buffer
-     → [Secondary: PoisonDetector]
+     → [secondary: `PoisonDetector`]
            │
            ├─ poison_audit_log.jsonl   (weekly audit records)
-           ├─ CLEAN     → weekly snapshot + unfreeze if frozen
-           ├─ WATCH     → alert, no action
-           ├─ SUSPICIOUS→ freeze primary
-           └─ POISONED  → freeze + rollback primary
+           ├─ clean     → weekly snapshot + unfreeze if frozen
+           ├─ watch     → alert, no action
+           ├─ suspicious→ freeze primary
+           └─ poisoned  → freeze + rollback primary
 
-Usage
+usage
 -----
-  # Production — called from cron
+  # production - called from cron
   python unified_engine.py --daily  logs/2024-03-04.json
   python unified_engine.py --weekly
 
-  # Manual full run (primary + secondary together)
+  # manual full run (primary + secondary together)
   python unified_engine.py --full  logs/today.json
 
-  # Check alerts
-  python unified_engine.py --alerts --severity HIGH
+  # check alerts
+  python unified_engine.py --alerts --severity high
 
-  # See audit history
+  # see audit history
   python unified_engine.py --audit-history
 
-  # From Python
-  from unified_engine import UnifiedEngine
-  engine = UnifiedEngine()
+  # from python
+  from unified_engine import `UnifiedEngine`
+  engine = `UnifiedEngine()`
   engine.run_daily("logs/today.json")   # every day
-  engine.run_weekly()                   # every Sunday
+  engine.run_weekly()                   # every sunday
 """
 
 from __future__ import annotations
@@ -85,21 +85,21 @@ from secondary.poison_detector import PoisonDetector
 
 
 # ---------------------------------------------------------------------------
-# UnifiedEngine
+# `UnifiedEngine`
 # ---------------------------------------------------------------------------
 
 class UnifiedEngine:
     """
-    Single entry point for both daily and weekly detection workflows.
+    single entry point for both daily and weekly detection workflows.
 
-    Parameters
+    parameters
     ----------
     health_dir      : where model snapshots and ledgers are stored
     alert_path      : path to the alert store (.jsonl)
-    output_dir      : where daily scored CSVs are written
-    ml_threshold    : primary ML score above which to generate an alert
+    output_dir      : where daily scored csvs are written
+    ml_threshold    : primary ml score above which to generate an alert
     rule_threshold  : rule score above which to generate an alert
-    contamination   : IF contamination fraction
+    contamination   : if contamination fraction
     dedup_minutes   : alert deduplication window in minutes
     """
 
@@ -116,7 +116,7 @@ class UnifiedEngine:
         Path(output_dir).mkdir(parents=True, exist_ok=True)
         self.output_dir = output_dir
 
-        # ── Primary model components ───────────────────────────────────
+        # ── primary model components ───────────────────────────────────
         self.scorer  = RealtimeScorer(contamination=contamination)
         self.rules   = RuleEngine()
         self.alerts  = AlertGenerator(
@@ -126,21 +126,21 @@ class UnifiedEngine:
             rule_threshold       = rule_threshold,
         )
 
-        # ModelHealth wraps the scorer, exposing it to the secondary
+        # `ModelHealth` wraps the scorer, exposing it to the secondary
         self.health = ModelHealth(scorer=self.scorer, health_dir=health_dir)
 
-        # ── Secondary model component ──────────────────────────────────
+        # ── secondary model component ──────────────────────────────────
         self.poison_detector = PoisonDetector(
             health            = self.health,
             audit_log_path    = str(Path(health_dir) / "poison_audit_log.jsonl"),
             ref_snapshot_path = str(Path(health_dir) / "reference_snapshot.pkl"),
         )
 
-        # Try to load a previously saved scorer state
+        # try to load a previously saved scorer state
         self._try_load_scorer(health_dir)
 
     # ------------------------------------------------------------------
-    # DAILY WORKFLOW  (called every day)
+    # daily workflow  (called every day)
     # ------------------------------------------------------------------
 
     def run_daily(
@@ -149,49 +149,49 @@ class UnifiedEngine:
         date:       str | None = None,
     ) -> dict:
         """
-        Full daily pipeline:
-          1. Parse logs
-          2. Score every event (primary ML + rule engine)
-          3. Generate and store alerts
-          4. Run daily health check (canary scores)
-          5. Record today's score distribution for secondary inspection
-          6. Save scored output to CSV
+        full daily pipeline:
+          1. parse logs
+          2. score every event (primary ml + rule engine)
+          3. generate and store alerts
+          4. run daily health check (canary scores)
+          5. record today's score distribution for secondary inspection
+          6. save scored output to csv
 
-        Parameters
+        parameters
         ----------
-        log_source : path to log file (.json/.evtx) or DataFrame
-        date       : ISO date string for the run (defaults to today)
+        log_source : path to log file (.json/.evtx) or `DataFrame`
+        date       : iso date string for the run (defaults to today)
 
-        Returns dict with scored_df, alerts, health_check
+        returns dict with scored_df, alerts, health_check
         """
         today = date or datetime.now(timezone.utc).date().isoformat()
-        _banner(f"PRIMARY MODEL  —  Daily Run  {today}")
+        _banner(f"PRIMARY MODEL  -  Daily Run  {today}")
 
-        # 1. Load
+        # 1. load
         df = self._load(log_source)
         print(f"  Events: {len(df):,}  |  Date: {today}")
 
         if self.scorer._frozen:
-            print(f"\n  ⚠  PRIMARY MODEL IS FROZEN — secondary audit flagged poisoning.")
+            print(f"\n  ⚠  PRIMARY MODEL IS FROZEN - secondary audit flagged poisoning.")
             print(f"  Events will be SCORED but learning is SUSPENDED.")
             print(f"  Resolve the weekly audit before resuming normal operation.\n")
 
-        # 2. Score all events
+        # 2. score all events
         scored_df, day_alerts = self._score_dataframe(df)
 
-        # 3. Record score distribution for the secondary model to inspect weekly
+        # 3. record score distribution for the secondary model to inspect weekly
         ml_scores = scored_df["primary_ml_score"].tolist()
         self.health.record_score_distribution(ml_scores, date=today)
 
-        # 4. Daily canary health check — records to canary_ledger
+        # 4. daily canary health check - records to canary_ledger
         health_check = self.health.daily_check()
 
-        # 5. Save output
+        # 5. save output
         out_path = os.path.join(self.output_dir, f"scored_{today}.csv")
         scored_df.to_csv(out_path, index=False)
         print(f"\n  Output saved → {out_path}")
 
-        # 6. Persist scorer state so weekly audit can inspect it
+        # 6. persist scorer state so weekly audit can inspect it
         self._save_scorer(self.health.health_dir)
 
         self.alerts.print_summary()
@@ -205,32 +205,32 @@ class UnifiedEngine:
         }
 
     # ------------------------------------------------------------------
-    # WEEKLY WORKFLOW  (called every Sunday)
+    # weekly workflow  (called every sunday)
     # ------------------------------------------------------------------
 
     def run_weekly(self) -> dict:
         """
-        Weekly secondary model audit of the primary model's integrity.
-          1. PoisonDetector reads 7-day canary + score ledgers
-          2. Inspects what the primary has been learning (buffer audit)
-          3. Compares current vs reference model sensitivity
-          4. Issues verdict: CLEAN / WATCH / SUSPICIOUS / POISONED
-          5. Takes action: freeze, rollback, snapshot, or unfreeze
+        weekly secondary model audit of the primary model's integrity.
+          1. `PoisonDetector` reads 7-day canary + score ledgers
+          2. inspects what the primary has been learning (buffer audit)
+          3. compares current vs reference model sensitivity
+          4. issues verdict: clean / watch / suspicious / poisoned
+          5. takes action: freeze, rollback, snapshot, or unfreeze
 
-        Returns the PoisonAuditResult as a dict.
+        returns the `PoisonAuditResult` as a dict.
         """
-        _banner("SECONDARY MODEL  —  Weekly Poison Audit")
+        _banner("SECONDARY MODEL  -  Weekly Poison Audit")
 
         audit_result = self.poison_detector.run_weekly_audit()
 
-        # Generate a model-integrity alert if concerning
+        # generate a model-integrity alert if concerning
         if audit_result.verdict in ("WATCH", "SUSPICIOUS", "POISONED"):
             self._generate_integrity_alert(audit_result)
 
         return audit_result.to_dict()
 
     # ------------------------------------------------------------------
-    # COMBINED  (for testing / one-shot runs)
+    # combined  (for testing / one-shot runs)
     # ------------------------------------------------------------------
 
     def run_full(
@@ -238,23 +238,23 @@ class UnifiedEngine:
         log_source:     str | pd.DataFrame,
         also_run_weekly: bool = True,
     ) -> dict:
-        """Run daily pipeline then immediately run the weekly audit."""
+        """run daily pipeline then immediately run the weekly audit."""
         daily  = self.run_daily(log_source)
         weekly = self.run_weekly() if also_run_weekly else {}
         return {"daily": daily, "weekly": weekly}
 
     # ------------------------------------------------------------------
-    # Event-by-event scoring  (for API / streaming integration)
+    # event-by-event scoring  (for api / streaming integration)
     # ------------------------------------------------------------------
 
     def process_event(self, event: dict) -> Alert | None:
-        """Score one event and return an Alert if warranted."""
+        """score one event and return an alert if warranted."""
         ml_r   = self.scorer.score_event(event)
         rule_r = self.rules.evaluate(event)
         return self.alerts.process_primary_result(event, ml_r, rule_r)
 
     # ------------------------------------------------------------------
-    # Query
+    # query
     # ------------------------------------------------------------------
 
     def get_alerts(
@@ -274,11 +274,11 @@ class UnifiedEngine:
         return self.health.status_report()
 
     # ------------------------------------------------------------------
-    # Maintenance mode  (section 10 of spec)
+    # maintenance mode  (section 10 of spec)
     # ------------------------------------------------------------------
 
     def enable_maintenance_mode(self, duration_minutes: int = 60) -> None:
-        """Suspend alert generation during planned maintenance."""
+        """suspend alert generation during planned maintenance."""
         import threading, time as _time
         self._maintenance = True
         print(f"  [Engine] ⚠  Maintenance mode ON for {duration_minutes} min.")
@@ -286,11 +286,11 @@ class UnifiedEngine:
         def _off():
             _time.sleep(duration_minutes * 60)
             self._maintenance = False
-            print("  [Engine] ✓  Maintenance mode OFF — alerts resumed.")
+            print("  [Engine] ✓  Maintenance mode OFF - alerts resumed.")
         threading.Thread(target=_off, daemon=True).start()
 
     # ------------------------------------------------------------------
-    # Internal helpers
+    # internal helpers
     # ------------------------------------------------------------------
 
     def _score_dataframe(
@@ -390,7 +390,7 @@ class UnifiedEngine:
 
 
 # ---------------------------------------------------------------------------
-# Shared print helpers
+# shared print helpers
 # ---------------------------------------------------------------------------
 
 def _banner(title: str) -> None:
@@ -409,7 +409,7 @@ def _print_alert(alert: Alert) -> None:
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# cli
 # ---------------------------------------------------------------------------
 
 def _build_parser() -> argparse.ArgumentParser:

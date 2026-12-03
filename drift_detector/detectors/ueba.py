@@ -1,19 +1,19 @@
 """
 detectors/ueba.py
 -----------------
-User and Entity Behavior Analytics (UEBA) detector.
+user and entity behavior analytics (ueba) detector.
 
-Model : Isolation Forest
-Why   : Works well on tabular user-stat vectors; no labels needed;
+model : isolation forest
+why   : works well on tabular user-stat vectors; no labels needed;
         naturally handles mixed-scale numeric features; fast at inference.
 
-Drift signals targeted
+drift signals targeted
 ----------------------
-  - Abnormal logon frequency for a user
-  - Sudden spike in failed authentication
-  - User accessing an unusual number of hosts
-  - Privilege escalation bursts
-  - Sharp change in process diversity
+  - abnormal logon frequency for a user
+  - sudden spike in failed authentication
+  - user accessing an unusual number of hosts
+  - privilege escalation bursts
+  - sharp change in process diversity
 """
 
 import numpy as np
@@ -26,17 +26,17 @@ from .base import BaseDetector
 
 class UEBADetector(BaseDetector):
     """
-    Isolation Forest trained on per-event user-behaviour statistics.
+    isolation forest trained on per-event user-behaviour statistics.
 
-    Parameters
+    parameters
     ----------
     contamination : float
-        Expected fraction of anomalous events in training data.
-        Tune upward (e.g. 0.05–0.10) for noisier environments.
+        expected fraction of anomalous events in training data.
+        tune upward (e.g. 0.05-0.10) for noisier environments.
     n_estimators : int
-        Number of isolation trees.  200 is a good default.
+        number of isolation trees.  200 is a good default.
     random_state : int
-        Seed for reproducibility.
+        seed for reproducibility.
     """
 
     FEATURE_COLS = [

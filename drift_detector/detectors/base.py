@@ -1,10 +1,10 @@
 """
 detectors/base.py
 -----------------
-Abstract base class all sub-detectors inherit from.
-Each detector:
+abstract base class all sub-detectors inherit from.
+each detector:
   - trains an unsupervised model on a baseline window
-  - scores new events, returning a 0–1 anomaly score
+  - scores new events, returning a 0-1 anomaly score
   - can be serialised / deserialised with pickle
 """
 
@@ -18,11 +18,11 @@ import pandas as pd
 
 class BaseDetector(abc.ABC):
     """
-    Interface contract for every behavioral drift sub-detector.
+    interface contract for every behavioral drift sub-detector.
 
-    Subclasses must implement:
-        fit(features: pd.DataFrame) -> self
-        score(features: pd.DataFrame) -> np.ndarray   (values in [0, 1])
+    subclasses must implement:
+        fit(features: `pd.DataFrame`) -> self
+        score(features: `pd.DataFrame`) -> np.ndarray   (values in [0, 1])
     """
 
     def __init__(self, name: str):
@@ -30,34 +30,34 @@ class BaseDetector(abc.ABC):
         self._fitted = False
 
     # ------------------------------------------------------------------
-    # Required overrides
+    # required overrides
     # ------------------------------------------------------------------
 
     @abc.abstractmethod
     def fit(self, features: pd.DataFrame) -> "BaseDetector":
-        """Train on a baseline (assumed-normal) feature DataFrame."""
+        """train on a baseline (assumed-normal) feature `DataFrame`."""
 
     @abc.abstractmethod
     def score(self, features: pd.DataFrame) -> np.ndarray:
         """
-        Return a float array of shape (len(features),) with values in [0, 1].
+        return a float array of shape (len(features),) with values in [0, 1].
         0 = perfectly normal,  1 = maximally anomalous.
         """
 
     # ------------------------------------------------------------------
-    # Shared helpers
+    # shared helpers
     # ------------------------------------------------------------------
 
     def fit_score(self, features: pd.DataFrame) -> np.ndarray:
-        """Fit and immediately score the same data (for baseline analysis)."""
+        """fit and immediately score the same data (for baseline analysis)."""
         self.fit(features)
         return self.score(features)
 
     @staticmethod
     def _normalise_scores(raw: np.ndarray) -> np.ndarray:
         """
-        Min-max normalise raw scores to [0, 1].
-        Handles edge case where all scores are identical.
+        min-max normalise raw scores to [0, 1].
+        handles edge case where all scores are identical.
         """
         lo, hi = raw.min(), raw.max()
         if hi == lo:

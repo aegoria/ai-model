@@ -1,29 +1,29 @@
 """
 batch_runner.py
 ---------------
-Scheduled batch job that:
-  1. Ingests new log files into the LogStore
-  2. Loads a rolling baseline window (default: last 7 days)
-  3. Fits all detectors on the baseline
-  4. Scores the current batch (today's events or a supplied file)
-  5. Saves scored results + model checkpoints
-  6. Prints a summary report
+scheduled batch job that:
+  1. ingests new log files into the `LogStore`
+  2. loads a rolling baseline window (default: last 7 days)
+  3. fits all detectors on the baseline
+  4. scores the current batch (today's events or a supplied file)
+  5. saves scored results + model checkpoints
+  6. prints a summary report
 
-Run modes
+run modes
 ---------
-  # Score today's events against last 7 days of baseline
+  # score today's events against last 7 days of baseline
   python batch_runner.py --ingest logs/audit_today.json
 
-  # Score a specific file without ingesting it
+  # score a specific file without ingesting it
   python batch_runner.py --score-only logs/audit_today.json
 
-  # Use existing saved models (skip retraining)
+  # use existing saved models (skip retraining)
   python batch_runner.py --ingest logs/today.json --use-saved-models
 
-  # Change baseline window
+  # change baseline window
   python batch_runner.py --ingest logs/today.json --baseline-days 14
 
-Scheduling (cron example — run every hour)
+scheduling (cron example - run every hour)
 ---------
   0 * * * * /usr/bin/python3 /path/to/batch_runner.py --ingest /var/log/audit/*.json
 """
@@ -40,7 +40,7 @@ from pathlib import Path
 
 import pandas as pd
 
-# Add drift_detector package root to path
+# add drift_detector package root to path
 sys.path.insert(0, os.path.dirname(__file__))
 
 from drift_detector.log_store  import LogStore
@@ -48,7 +48,7 @@ from pipeline   import DriftDetectionPipeline
 
 
 # ---------------------------------------------------------------------------
-# Defaults
+# defaults
 # ---------------------------------------------------------------------------
 
 DEFAULT_STORE_ROOT    = "./log_store"
@@ -60,21 +60,21 @@ DEFAULT_CONTAMINATION = 0.02
 
 
 # ---------------------------------------------------------------------------
-# BatchRunner
+# `BatchRunner`
 # ---------------------------------------------------------------------------
 
 class BatchRunner:
     """
-    Orchestrates log ingestion, model training, and scoring for batch runs.
+    orchestrates log ingestion, model training, and scoring for batch runs.
 
-    Parameters
+    parameters
     ----------
-    store_root      : path to the LogStore directory
+    store_root      : path to the `LogStore` directory
     models_dir      : where to save/load fitted detector models
-    output_dir      : where scored CSV files are written
+    output_dir      : where scored csv files are written
     baseline_days   : how many days of history to use as training baseline
     threshold       : anomaly score cutoff
-    contamination   : expected anomaly fraction for Isolation Forest
+    contamination   : expected anomaly fraction for isolation forest
     """
 
     def __init__(
@@ -100,7 +100,7 @@ class BatchRunner:
         Path(models_dir).mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------
-    # Main entry points
+    # main entry points
     # ------------------------------------------------------------------
 
     def run(
@@ -110,29 +110,29 @@ class BatchRunner:
         score_only_path:  str | None       = None,
     ) -> pd.DataFrame:
         """
-        Full batch run.
+        full batch run.
 
-        Parameters
+        parameters
         ----------
         ingest_paths      : list of log file paths to ingest before scoring
         use_saved_models  : skip retraining; load previously saved models
         score_only_path   : score this file without ingesting it into the store
 
-        Returns
+        returns
         -------
-        Scored DataFrame for the current batch
+        scored `DataFrame` for the current batch
         """
         t0 = time.perf_counter()
         _banner("Batch Run", datetime.now(timezone.utc).isoformat())
 
-        # 1. Ingest new files
+        # 1. ingest new files
         if ingest_paths:
             for path in ingest_paths:
                 for fpath in glob.glob(path):
                     print(f"\n[Batch] Ingesting {fpath} ...")
                     self.store.ingest(fpath)
 
-        # 2. Load baseline
+        # 2. load baseline
         print(f"\n[Batch] Loading {self.baseline_days}-day baseline ...")
         baseline_df = self.store.get_baseline(days=self.baseline_days)
 
@@ -141,7 +141,7 @@ class BatchRunner:
                   "Using transductive mode (scoring same data as training).")
             baseline_df = None
 
-        # 3. Load or train models
+        # 3. load or train models
         if use_saved_models and _models_exist(self.models_dir):
             print(f"\n[Batch] Loading saved models from {self.models_dir} ...")
             self.pipeline.load_models(self.models_dir)
@@ -152,7 +152,7 @@ class BatchRunner:
         else:
             print("\n[Batch] Skipping separate training (no baseline yet).")
 
-        # 4. Get live data to score
+        # 4. get live data to score
         if score_only_path:
             print(f"\n[Batch] Loading score-only data: {score_only_path} ...")
             live_df = self.pipeline._load(score_only_path)
@@ -164,14 +164,14 @@ class BatchRunner:
             print("[Batch] No live events to score. Exiting.")
             return pd.DataFrame()
 
-        # 5. Score
+        # 5. score
         print(f"\n[Batch] Scoring {len(live_df)} events ...")
         if baseline_df is not None and not use_saved_models:
             result = self.pipeline.run_incremental(baseline_df, live_df)
         else:
             result = self.pipeline.run(live_df)
 
-        # 6. Save output
+        # 6. save output
         out_path = self._save_results(result)
 
         elapsed = time.perf_counter() - t0
@@ -183,11 +183,11 @@ class BatchRunner:
         return result
 
     # ------------------------------------------------------------------
-    # Helpers
+    # helpers
     # ------------------------------------------------------------------
 
     def _fit_on_baseline(self, baseline_df: pd.DataFrame) -> None:
-        """Fit all detectors on the baseline DataFrame."""
+        """fit all detectors on the baseline `DataFrame`."""
         from features import build_all_features
 
         feats = build_all_features(baseline_df)
@@ -228,7 +228,7 @@ class BatchRunner:
         print(flagged[display_cols].to_string(index=False, max_colwidth=60))
 
     def store_stats(self) -> None:
-        """Print a summary of what's in the log store."""
+        """print a summary of what's in the log store."""
         stats = self.store.stats()
         if stats.empty:
             print("[Batch] Log store is empty.")
@@ -238,7 +238,7 @@ class BatchRunner:
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# helpers
 # ---------------------------------------------------------------------------
 
 def _banner(title: str, detail: str = "") -> None:
@@ -258,7 +258,7 @@ def _models_exist(models_dir: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# cli
 # ---------------------------------------------------------------------------
 
 def _build_parser() -> argparse.ArgumentParser:

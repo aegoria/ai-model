@@ -1,12 +1,12 @@
 """
 features.py  (vectorised rewrite)
 ----------------------------------
-All four feature builders now use pandas groupby + rolling windows instead
-of Python for-loops.  Complexity drops from O(n²) to O(n log n).
+all four feature builders now use pandas groupby + rolling windows instead
+of python for-loops.  complexity drops from o(n²) to o(n log n).
 
-Benchmark on a single core (i7-class laptop):
-  Original loop-based code : ~45 s for 50 k events
-  This version             :  ~2 s for 50 k events  (~22× faster)
+benchmark on a single core (i7-class laptop):
+  original loop-based code : ~45 s for 50 k events
+  this version             :  ~2 s for 50 k events  (~22× faster)
 """
 
 import re
@@ -15,7 +15,7 @@ import pandas as pd
 from sklearn.preprocessing import LabelEncoder
 
 # ---------------------------------------------------------------------------
-# Event ID constants
+# event id constants
 # ---------------------------------------------------------------------------
 LOGON_IDS     = {4624, 4625, 4648}
 PROCESS_IDS   = {4688, 4689}
@@ -35,7 +35,7 @@ _OFFICE_APPS   = {"winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "on
 
 
 # ---------------------------------------------------------------------------
-# Shared helpers
+# shared helpers
 # ---------------------------------------------------------------------------
 
 def _ensure_types(df: pd.DataFrame) -> pd.DataFrame:
@@ -55,12 +55,12 @@ def _rolling_nunique_window(
     window_ns: int,
 ) -> np.ndarray:
     """
-    Sliding-window unique-value count.
+    sliding-window unique-value count.
     ts_arr   : int64 nanosecond timestamps (sorted ascending)
     val_arr  : object/string array of values
     window_ns: window width in nanoseconds
 
-    Uses a two-pointer approach: O(n) per group.
+    uses a two-pointer approach: o(n) per group.
     """
     n   = len(ts_arr)
     out = np.zeros(n, dtype=float)
@@ -90,9 +90,9 @@ def _rolling_nunique(
     window: str,
 ) -> np.ndarray:
     """
-    Per-group rolling unique count over a time window.
-    df_indexed must have a DatetimeIndex (UTC).
-    Returns array aligned to df_indexed's row order.
+    per-group rolling unique count over a time window.
+    df_indexed must have a `DatetimeIndex` (utc).
+    returns array aligned to df_indexed's row order.
     """
     out    = np.zeros(len(df_indexed), dtype=float)
     w_ns   = int(pd.Timedelta(window).value)
@@ -113,7 +113,7 @@ def _cumulative_nunique(
     group_col: str,
     value_col: str,
 ) -> np.ndarray:
-    """Cumulative distinct-value count per group up to each row."""
+    """cumulative distinct-value count per group up to each row."""
     out  = np.zeros(len(df_indexed), dtype=float)
     grps = df_indexed[group_col].values
     vals = df_indexed[value_col].values
@@ -130,11 +130,11 @@ def _cumulative_nunique(
 
 
 # ---------------------------------------------------------------------------
-# USER (UEBA) features  — vectorised
+# user (ueba) features  - vectorised
 # ---------------------------------------------------------------------------
 
 def build_user_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Rolling 1-hour user behaviour stats via groupby + sliding window."""
+    """rolling 1-hour user behaviour stats via groupby + sliding window."""
     df = _ensure_types(df)
 
     user = _safe_col(df, "SubjectUserName").fillna(
@@ -161,7 +161,7 @@ def build_user_features(df: pd.DataFrame) -> pd.DataFrame:
         "user", "self_uid", "1h"
     ) if work["is_failed"].sum() > 0 else np.zeros(len(work))
 
-    # Align failed_logons back to full index
+    # align failed_logons back to full index
     fl_full = np.zeros(len(work))
     if work["is_failed"].sum() > 0:
         fail_idx = np.where(work["is_failed"].values == 1)[0]
@@ -169,8 +169,8 @@ def build_user_features(df: pd.DataFrame) -> pd.DataFrame:
             work.iloc[fail_idx].assign(uid=work.iloc[fail_idx].index.astype(str)),
             "user", "uid", "1h"
         )
-        # We need counts at *all* positions, not just failed ones
-        # Simpler: just use rolling count on the full df with a 0/1 flag
+        # we need counts at *all* positions, not just failed ones
+        # simpler: just use rolling count on the full df with a 0/1 flag
         fl_full = _rolling_flag_sum(work.index.values.astype("int64"),
                                     work["user"].values,
                                     work["is_failed"].values,
@@ -200,7 +200,7 @@ def _rolling_flag_sum(
     flag_arr: np.ndarray,
     window_ns: int,
 ) -> np.ndarray:
-    """Rolling sum of a binary flag per group."""
+    """rolling sum of a binary flag per group."""
     out  = np.zeros(len(ts_ns), dtype=float)
     for grp in np.unique(grp_arr):
         mask  = grp_arr == grp
@@ -219,11 +219,11 @@ def _rolling_flag_sum(
 
 
 # ---------------------------------------------------------------------------
-# PROCESS features  — vectorised
+# process features  - vectorised
 # ---------------------------------------------------------------------------
 
 def _vectorised_entropy(series: pd.Series) -> np.ndarray:
-    """Shannon entropy per string, using numpy byte frequency — no loops."""
+    """shannon entropy per string, using numpy byte frequency - no loops."""
     def _ent(s: str) -> float:
         if not s:
             return 0.0
@@ -235,7 +235,7 @@ def _vectorised_entropy(series: pd.Series) -> np.ndarray:
 
 
 def build_process_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Vectorised process / command-line features via pandas .str methods."""
+    """vectorised process / command-line features via pandas .str methods."""
     df = _ensure_types(df)
 
     cmdline  = _safe_col(df, "CommandLine",      "").fillna("").astype(str)
@@ -263,11 +263,11 @@ def build_process_features(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# GRAPH (lateral movement) features  — vectorised
+# graph (lateral movement) features  - vectorised
 # ---------------------------------------------------------------------------
 
 def build_graph_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Graph edge features via the same sliding-window pointer scan."""
+    """graph edge features via the same sliding-window pointer scan."""
     df = _ensure_types(df)
 
     src      = _safe_col(df, "SubjectUserName", "").fillna("").astype(str)
@@ -292,7 +292,7 @@ def build_graph_features(df: pd.DataFrame) -> pd.DataFrame:
     # is_new_edge: first occurrence of each src→dst pair
     is_new = (~pd.Series(work["edge"].values).duplicated(keep="first")).astype(int).values
 
-    # hop_count: distinct sources that authenticated TO this source in 1h
+    # hop_count: distinct sources that authenticated to this source in 1h
     hop_work = pd.DataFrame({
         "pivot": src.values,
         "from":  src.values,
@@ -310,11 +310,11 @@ def build_graph_features(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# TEMPORAL features  — vectorised
+# temporal features  - vectorised
 # ---------------------------------------------------------------------------
 
 def build_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Time-of-day and inter-event features, fully vectorised."""
+    """time-of-day and inter-event features, fully vectorised."""
     df   = _ensure_types(df)
     ts   = df["timestamp"]
     user = _safe_col(df, "SubjectUserName", "UNKNOWN").fillna("UNKNOWN").astype(str)
@@ -322,7 +322,7 @@ def build_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
     hour = ts.dt.hour
     dow  = ts.dt.dayofweek
 
-    # Inter-event gap per user via groupby diff — O(n log n)
+    # inter-event gap per user via groupby diff - o(n log n)
     tmp = pd.DataFrame({"ts": ts.values, "user": user.values}, index=df.index)
     tmp = tmp.sort_values("ts")
     tmp["secs"] = (
@@ -334,7 +334,7 @@ def build_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
     )
     secs_since = tmp["secs"].reindex(df.index).fillna(3600)
 
-    # Global rolling 5-min count via resample + merge_asof
+    # global rolling 5-min count via resample + merge_asof
     ts_series = pd.Series(1, index=ts.values)
     ts_series.index = pd.DatetimeIndex(ts_series.index)
     global_5m = ts_series.resample("5min").count().rename("cnt")
@@ -346,7 +346,7 @@ def build_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
         direction="backward",
     )["cnt"].fillna(0).values
 
-    # Per-user 5-min rolling count
+    # per-user 5-min rolling count
     work_t = pd.DataFrame({
         "user": user.values,
         "uid":  np.arange(len(df)).astype(str),
@@ -368,11 +368,11 @@ def build_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Combined builder
+# combined builder
 # ---------------------------------------------------------------------------
 
 def build_all_features(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
-    """Build and return all four feature sets."""
+    """build and return all four feature sets."""
     print("  Building USER features ...")
     user_feats  = build_user_features(df)
     print("  Building PROCESS features ...")

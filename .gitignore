@@ -1,10 +1,28 @@
+# os and editors
 .DS_Store
-.DS_Store
-.DS_Store
-*.jsonl
-drift_detector/.DS_Store
+.idea/
+.vscode/
+
+# python
+__pycache__/
 *.pyc
-primary_health/canary_ledger.json
+.venv/
+venv/
+
+# runtime model state (rebuilt on first run)
+drift_detector/primary_health/
+drift_detector/scored_output/
+primary_health/
+scored_output/
 *.pkl
+*.jsonl
+
+# generated data and reports
 *.json
 *.csv
+reports/*.pdf
+
+# secrets
+.env
+.env.*
+!.env.example

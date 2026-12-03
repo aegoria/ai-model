@@ -1,15 +1,14 @@
 """
 api_server.py
 -------------
-FastAPI HTTP wrapper around the UnifiedEngine for integration with
-the Aegoria pipeline. Receives Rust SecurityReport JSON and returns
-AI-enriched threat analysis.
+fastapi http wrapper around the `UnifiedEngine` for integration with
+the aegoria pipeline. receives rust `SecurityReport` json and returns
+ai-enriched threat analysis.
 
-Start with:
-    uvicorn drift_detector.api_server:app --host 0.0.0.0 --port 5001
+start with (from the ai-model folder):
+    python -m uvicorn drift_detector.api_server:app --port 5001
 
-Or from the drift_detector directory:
-    uvicorn api_server:app --host 0.0.0.0 --port 5001
+model state lives next to this file, so the working directory does not matter.
 """
 
 from __future__ import annotations
@@ -22,28 +21,30 @@ from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from typing import Any
 
-sys.path.insert(0, os.path.dirname(__file__))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 
 from unified_engine import UnifiedEngine
 from rust_adapter import convert_report_events
 
-app = FastAPI(title="Aegoria AI Analysis Service", version="1.0.0")
+app = FastAPI(title="aegoria ai analysis service", version="1.0.0")
 
-# Initialize engine once at startup
+# one engine for the process, state anchored to this package
 engine = UnifiedEngine(
-    health_dir="./primary_health",
-    alert_path="./alerts.jsonl",
-    output_dir="./scored_output",
+    health_dir=os.path.join(HERE, "primary_health"),
+    alert_path=os.path.join(HERE, "alerts.jsonl"),
+    output_dir=os.path.join(HERE, "scored_output"),
 )
+MAX_TIMELINE_EVENTS = 20_000
 
 MODEL_VERSION = "1.0.0"
 
 
 class AnalyzeRequest(BaseModel):
-    """Accepts the full Rust SecurityReport JSON."""
+    """accepts the full rust `SecurityReport` json."""
     timestamp: str | None = None
     system_health: str | Any = None
     events_processed: int | None = None
@@ -57,12 +58,11 @@ class AnalyzeRequest(BaseModel):
     recommendations: list | None = None
     attack_timeline: dict | None = None
 
-    class Config:
-        extra = "allow"
+    model_config = ConfigDict(extra="allow")
 
 
 def classify_threat(alerts: list[dict], risk_score: int | None) -> str:
-    """Determine overall threat classification from alerts and risk score."""
+    """determine overall threat classification from alerts and risk score."""
     if not alerts and (risk_score or 0) < 20:
         return "benign"
 
@@ -100,11 +100,11 @@ def classify_threat(alerts: list[dict], risk_score: int | None) -> str:
 
 
 def extract_primary_technique(alerts: list[dict], events: list[dict]) -> str | None:
-    """Find the most significant MITRE technique from alerts and events."""
+    """find the most significant mitre technique from alerts and events."""
     techniques: list[str] = []
     for a in alerts:
         techniques.extend(a.get("techniques", []))
-    # Also check enrichment metadata from adapter
+    # also check enrichment metadata from adapter
     for ev in events:
         t = ev.get("_mitre_technique")
         if t:
@@ -120,7 +120,7 @@ def build_explanation(
     classification: str,
     risk_score: int | None,
 ) -> str:
-    """Build a human-readable explanation of the threat analysis."""
+    """build a human-readable explanation of the threat analysis."""
     parts = []
     n_events = len(events)
     n_alerts = len(alerts)
@@ -136,7 +136,7 @@ def build_explanation(
         sev_parts = [f"{c} {s}" for s, c in severities.most_common()]
         parts.append(f"Severity breakdown: {', '.join(sev_parts)}.")
 
-    # Describe the classification
+    # describe the classification
     desc_map = {
         "brute_force_attack": "Pattern consistent with brute-force credential attacks.",
         "credential_compromise": "Evidence of credential theft or compromise detected.",
@@ -155,7 +155,7 @@ def build_explanation(
     if classification in desc_map:
         parts.append(desc_map[classification])
 
-    # Add enrichment from event metadata
+    # add enrichment from event metadata
     event_classifications = Counter(
         ev.get("_classification") for ev in events if ev.get("_classification")
     )
@@ -167,7 +167,7 @@ def build_explanation(
 
 
 def compute_attack_vectors(events: list[dict]) -> list[str]:
-    """Extract unique attack vector types from converted events."""
+    """extract unique attack vector types from converted events."""
     vectors = Counter(
         ev.get("_classification") for ev in events if ev.get("_classification")
     )
@@ -182,15 +182,18 @@ def health_check():
 @app.post("/analyze")
 def analyze_report(report: AnalyzeRequest):
     """
-    Analyze a Rust SecurityReport and return AI-enriched results.
+    analyze a rust `SecurityReport` and return ai-enriched results.
 
-    1. Convert timeline events to ai-model format
-    2. Process each event through UnifiedEngine
-    3. Aggregate scores and classifications
-    4. Return enriched analysis with explanation
+    1. convert timeline events to ai-model format
+    2. process each event through `UnifiedEngine`
+    3. aggregate scores and classifications
+    4. return enriched analysis with explanation
     """
     try:
         report_dict = report.model_dump()
+        timeline = (report_dict.get("attack_timeline") or {}).get("events") or []
+        if not isinstance(timeline, list) or len(timeline) > MAX_TIMELINE_EVENTS:
+            raise HTTPException(status_code=413, detail="attack_timeline is too large or malformed")
         events = convert_report_events(report_dict)
 
         fired_alerts = []
@@ -203,10 +206,10 @@ def analyze_report(report: AnalyzeRequest):
                     fired_alerts.append(alert.to_dict())
                     scores.append(alert.final_score)
             except Exception:
-                # Skip individual event failures
+                # skip individual event failures
                 continue
 
-        # Compute aggregate AI threat score
+        # compute aggregate ai threat score
         if scores:
             ai_threat_score = round(max(scores), 4)
             confidence = round(sum(scores) / len(scores), 4)
@@ -219,7 +222,7 @@ def analyze_report(report: AnalyzeRequest):
 
         classification = classify_threat(fired_alerts, report.risk_score)
 
-        # If no alerts but we have enrichment metadata, use that
+        # if no alerts but we have enrichment metadata, use that
         if classification in ("unknown_anomaly", "benign") and events:
             event_classifications = Counter(
                 ev.get("_classification") for ev in events if ev.get("_classification")
@@ -249,17 +252,15 @@ def analyze_report(report: AnalyzeRequest):
             "analyzed_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    except Exception as e:
+    except HTTPException:
+        raise
+    except Exception:
+        # full trace stays in the server log, the client gets a generic message
         traceback.print_exc()
-        raise HTTPException(
-            status_code=500,
-            detail=f"AI analysis failed: {str(e)}"
-        )
+        raise HTTPException(status_code=500, detail="ai analysis failed")
 
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
-    return JSONResponse(
-        status_code=500,
-        content={"error": "Internal server error", "detail": str(exc)},
-    )
+    traceback.print_exception(exc)
+    return JSONResponse(status_code=500, content={"error": "internal server error"})

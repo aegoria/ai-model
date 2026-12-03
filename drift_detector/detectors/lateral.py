@@ -1,20 +1,20 @@
 """
 detectors/lateral.py
 --------------------
-Lateral movement detector using graph-derived edge features.
+lateral movement detector using graph-derived edge features.
 
-Model  : Isolation Forest on per-event graph statistics.
-Why    : Lateral movement leaves a graph signature — an attacker touches
+model  : isolation forest on per-event graph statistics.
+why    : lateral movement leaves a graph signature - an attacker touches
          many hosts in short time windows, creates new source→target edges,
-         and elevates privilege.  These patterns are hard to fake as normal.
+         and elevates privilege.  these patterns are hard to fake as normal.
 
-Drift signals targeted
+drift signals targeted
 ----------------------
-  - A user suddenly reaches an abnormally high number of distinct hosts (fan-out)
-  - Many new (never-before-seen) src→dst edges appearing
-  - High in-degree on a single destination (many sources piling into one target)
-  - Privilege use coinciding with novel edge creation
-  - Multi-hop chains (attacker pivoting A → B → C)
+  - a user suddenly reaches an abnormally high number of distinct hosts (fan-out)
+  - many new (never-before-seen) src→dst edges appearing
+  - high in-degree on a single destination (many sources piling into one target)
+  - privilege use coinciding with novel edge creation
+  - multi-hop chains (attacker pivoting a → b → c)
 """
 
 import numpy as np
@@ -27,17 +27,17 @@ from .base import BaseDetector
 
 class LateralMovementDetector(BaseDetector):
     """
-    Isolation Forest over graph-topology features extracted per event.
+    isolation forest over graph-topology features extracted per event.
 
-    Parameters
+    parameters
     ----------
     contamination : float
-        Expected anomaly fraction.
+        expected anomaly fraction.
     n_estimators  : int
-        Isolation Forest tree count.
+        isolation forest tree count.
     high_fanout_threshold : int
-        Number of unique destinations above which an event is pre-flagged.
-        Used only for the `explain()` helper, not for scoring.
+        number of unique destinations above which an event is pre-flagged.
+        used only for the `explain()` helper, not for scoring.
     """
 
     FEATURE_COLS = [
@@ -89,16 +89,16 @@ class LateralMovementDetector(BaseDetector):
 
     def explain(self, features: pd.DataFrame, scores: np.ndarray) -> pd.DataFrame:
         """
-        Return a human-readable explanation for the top anomalous events.
+        return a human-readable explanation for the top anomalous events.
 
-        Parameters
+        parameters
         ----------
-        features : pd.DataFrame  (graph feature set)
+        features : `pd.DataFrame`  (graph feature set)
         scores   : np.ndarray    (output of score())
 
-        Returns
+        returns
         -------
-        DataFrame with event index, score, and a short reason string.
+        `DataFrame` with event index, score, and a short reason string.
         """
         reasons = []
         for i, row in features.iterrows():
@@ -113,7 +113,7 @@ class LateralMovementDetector(BaseDetector):
                 parts.append(f"multi-hop ({int(row['hop_count'])} hops)")
             if row.get("dst_in_degree_1h", 0) >= self.high_fanout_threshold:
                 parts.append(f"high fan-in on target ({int(row['dst_in_degree_1h'])} sources)")
-            reasons.append("; ".join(parts) if parts else "—")
+            reasons.append("; ".join(parts) if parts else "-")
 
         return pd.DataFrame({
             "event_index":       list(features.index),

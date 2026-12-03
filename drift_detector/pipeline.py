@@ -1,17 +1,17 @@
 """
 pipeline.py
 -----------
-End-to-end behavioral drift detection pipeline.
+end-to-end behavioral drift detection pipeline.
 
-Usage
+usage
 -----
-  # From Python
-  from pipeline import DriftDetectionPipeline
-  pipeline = DriftDetectionPipeline()
+  # from python
+  from pipeline import `DriftDetectionPipeline`
+  pipeline = `DriftDetectionPipeline()`
   result   = pipeline.run("path/to/audit.json")
-  result.to_csv("scored_events.csv", index=False)
+  result.to_csv("scored_events.csv", index=false)
 
-  # From CLI
+  # from cli
   python pipeline.py audit.json
   python pipeline.py audit.json --strategy max --threshold 0.70 --out results.csv
 """
@@ -25,7 +25,7 @@ import sys
 import numpy as np
 import pandas as pd
 
-# Local imports — add project root to path when running as __main__
+# local imports - add project root to path when running as __main__
 sys.path.insert(0, os.path.dirname(__file__))
 
 from features import build_all_features
@@ -37,47 +37,47 @@ from fusion             import ScoreFusion, DEFAULT_WEIGHTS, FusionStrategy
 
 
 # ---------------------------------------------------------------------------
-# Pipeline
+# pipeline
 # ---------------------------------------------------------------------------
 
 class DriftDetectionPipeline:
     """
-    Orchestrates feature engineering, detector training, scoring, and fusion.
+    orchestrates feature engineering, detector training, scoring, and fusion.
 
-    Architecture overview
+    architecture overview
     ---------------------
 
-      Raw log DataFrame  (from parse_logs.py)
+      raw log `DataFrame`  (from parse_logs.py)
               │
               ▼
       ┌─────────────────────────┐
-      │   Feature Engineering   │
-      │  USER / PROCESS /       │
-      │  GRAPH / TEMPORAL       │
+      │   feature engineering   │
+      │  user / process /       │
+      │  graph / temporal       │
       └────────┬────────────────┘
                │
        ┌───────┼──────────────────────┐
        ▼       ▼          ▼           ▼
-    UEBA    Process    Lateral    Temporal
-    (IF)   (TFIDF+IF)   (IF)      (GMM)
+    ueba    process    lateral    temporal
+    (if)   (tfidf+if)   (if)      (gmm)
        │       │          │           │
        └───────┴──────────┴───────────┘
                           │
                     ┌─────▼─────┐
-                    │  Fusion   │  weighted_mean / max /
-                    │  Layer    │  softmax_weighted /
+                    │  fusion   │  weighted_mean / max /
+                    │  layer    │  softmax_weighted /
                     └─────┬─────┘  geometric_mean
                           │
-                  per-event anomaly score  [0–1]
+                  per-event anomaly score  [0-1]
                   + severity label
                   + is_anomaly flag
 
-    Parameters
+    parameters
     ----------
-    weights    : dict  optional  — override DEFAULT_WEIGHTS
-    strategy   : str             — fusion strategy
-    threshold  : float           — anomaly flag cutoff
-    contamination : float        — passed to all IF-based detectors
+    weights    : dict  optional  - override `DEFAULT_WEIGHTS`
+    strategy   : str             - fusion strategy
+    threshold  : float           - anomaly flag cutoff
+    contamination : float        - passed to all if-based detectors
     """
 
     def __init__(
@@ -103,30 +103,30 @@ class DriftDetectionPipeline:
         )
 
     # ------------------------------------------------------------------
-    # Main entry points
+    # main entry points
     # ------------------------------------------------------------------
 
     def run(self, source: str | pd.DataFrame) -> pd.DataFrame:
         """
-        Load logs, engineer features, fit all detectors, score, and fuse.
+        load logs, engineer features, fit all detectors, score, and fuse.
 
-        Parameters
+        parameters
         ----------
-        source : str path to a .json / .evtx file, or an already-parsed DataFrame
+        source : str path to a .json / .evtx file, or an already-parsed `DataFrame`
 
-        Returns
+        returns
         -------
         result_df : original events + score columns appended
         """
-        # 1. Load
+        # 1. load
         df = self._load(source)
         print(f"\n[Pipeline] {len(df)} events loaded")
 
-        # 2. Feature engineering
+        # 2. feature engineering
         print("[Pipeline] Engineering features ...")
         feature_sets = build_all_features(df)
 
-        # 3. Fit + score each detector
+        # 3. fit + score each detector
         print("[Pipeline] Fitting detectors ...")
         sub_scores: dict[str, np.ndarray] = {}
 
@@ -139,18 +139,18 @@ class DriftDetectionPipeline:
 
         for name, detector in self.detectors.items():
             feats = detector_to_features[name]
-            # Transductive mode: fit and score the same window
-            # In production, swap to: detector.fit(baseline_feats).score(live_feats)
+            # transductive mode: fit and score the same window
+            # in production, swap to: detector.fit(baseline_feats).score(live_feats)
             scores = detector.fit_score(feats)
             sub_scores[name] = scores
             print(f"  [{name}] scored {len(scores)} events  "
                   f"(mean={scores.mean():.3f}, max={scores.max():.3f})")
 
-        # 4. Fuse
+        # 4. fuse
         print("[Pipeline] Fusing scores ...")
         fused = self.fusion.fuse(sub_scores)
 
-        # 5. Assemble result
+        # 5. assemble result
         result = self.fusion.build_result_df(df, sub_scores, fused)
         self.fusion.summary(result)
 
@@ -162,16 +162,16 @@ class DriftDetectionPipeline:
         live_df: pd.DataFrame,
     ) -> pd.DataFrame:
         """
-        Production mode: fit on a historical baseline, score only new events.
+        production mode: fit on a historical baseline, score only new events.
 
-        Parameters
+        parameters
         ----------
         baseline_df : historical events (assumed normal)
         live_df     : new events to score
 
-        Returns
+        returns
         -------
-        Scored live_df with anomaly columns appended.
+        scored live_df with anomaly columns appended.
         """
         print(f"\n[Pipeline] Fitting on {len(baseline_df)} baseline events ...")
         base_features = build_all_features(baseline_df)
@@ -206,13 +206,13 @@ class DriftDetectionPipeline:
         return result
 
     def save_models(self, directory: str) -> None:
-        """Persist all fitted detectors to disk."""
+        """persist all fitted detectors to disk."""
         os.makedirs(directory, exist_ok=True)
         for name, detector in self.detectors.items():
             detector.save(os.path.join(directory, f"{name}.pkl"))
 
     def load_models(self, directory: str) -> None:
-        """Reload all detectors from a saved directory."""
+        """reload all detectors from a saved directory."""
         from detectors.base import BaseDetector
         for name in self.detectors:
             path = os.path.join(directory, f"{name}.pkl")
@@ -220,20 +220,20 @@ class DriftDetectionPipeline:
                 self.detectors[name] = BaseDetector.load(path)
 
     # ------------------------------------------------------------------
-    # Internal helpers
+    # internal helpers
     # ------------------------------------------------------------------
 
     @staticmethod
     def _load(source) -> pd.DataFrame:
         if isinstance(source, pd.DataFrame):
             return source.copy()
-        # Import here to avoid circular dependency if used as a library
+        # import here to avoid circular dependency if used as a library
         from parse_logs import parse_log
         return parse_log(source)
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# cli
 # ---------------------------------------------------------------------------
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -246,7 +246,7 @@ def _build_parser() -> argparse.ArgumentParser:
                    choices=["weighted_mean", "max", "softmax_weighted", "geometric_mean"],
                    help="Score fusion strategy")
     p.add_argument("--threshold",    type=float, default=0.65,
-                   help="Anomaly flag threshold (0–1)")
+                   help="Anomaly flag threshold (0-1)")
     p.add_argument("--contamination",type=float, default=0.02,
                    help="Expected anomaly fraction for Isolation Forest")
     p.add_argument("--out",          default=None,
@@ -271,7 +271,7 @@ if __name__ == "__main__":
     result.to_csv(out_path, index=False)
     print(f"[Pipeline] Results saved → {out_path}")
 
-    # Print top anomalies
+    # print top anomalies
     top = (
         result[result["is_anomaly"]]
         .sort_values("anomaly_score", ascending=False)

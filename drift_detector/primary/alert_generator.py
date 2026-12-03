@@ -1,43 +1,43 @@
 """
 primary/alert_generator.py
 --------------------------
-Creates, stores, deduplicates, and manages alerts from both the
+creates, stores, deduplicates, and manages alerts from both the
 primary (real-time) and secondary (long-term drift) models.
 
-Alert lifecycle
+alert lifecycle
 ---------------
-  OPEN     → alert created, not yet acknowledged
-  REVIEWED → analyst has seen it
-  CLOSED   → resolved or dismissed
-  ESCALATED→ elevated to higher severity by cross-model correlation
+  open     → alert created, not yet acknowledged
+  reviewed → analyst has seen it
+  closed   → resolved or dismissed
+  escalated→ elevated to higher severity by cross-model correlation
 
-Alert sources
+alert sources
 -------------
-  PRIMARY_ML      : per-event ML anomaly score exceeded threshold
-  PRIMARY_RULE    : deterministic rule fired
-  SECONDARY_DRIFT : long-term behavioral drift report
-  CORRELATED      : both primary + secondary fired on same entity
+  `PRIMARY_ML`      : per-event ml anomaly score exceeded threshold
+  `PRIMARY_RULE`    : deterministic rule fired
+  `SECONDARY_DRIFT` : long-term behavioral drift report
+  correlated      : both primary + secondary fired on same entity
 
-Deduplication
+deduplication
 -------------
-  Alerts are deduplicated within a configurable time window.
-  Two alerts are considered duplicates if:
-    • Same entity (user/host)
-    • Same technique or rule name
-    • Within dedup_window_minutes of each other
+  alerts are deduplicated within a configurable time window.
+  two alerts are considered duplicates if:
+    • same entity (user/host)
+    • same technique or rule name
+    • within dedup_window_minutes of each other
 
-Correlation (primary × secondary)
+correlation (primary × secondary)
 -----------------------------------
-  When the primary model flags an entity AND the secondary drift model
-  has that entity at WATCH or above, the alert is automatically
-  escalated and labeled as CORRELATED — highest confidence signal.
+  when the primary model flags an entity and the secondary drift model
+  has that entity at watch or above, the alert is automatically
+  escalated and labeled as correlated - highest confidence signal.
 
-Storage
+storage
 -------
-  Alerts are stored in a JSON-Lines file (.jsonl) — one JSON object
-  per line.  This allows streaming appends without loading the full file.
-  The AlertGenerator can also emit alerts as Python dicts for direct
-  integration with a REST API response.
+  alerts are stored in a json-lines file (.jsonl) - one json object
+  per line.  this allows streaming appends without loading the full file.
+  the `AlertGenerator` can also emit alerts as python dicts for direct
+  integration with a rest api response.
 """
 
 from __future__ import annotations
@@ -51,30 +51,30 @@ from typing import Any
 
 
 # ---------------------------------------------------------------------------
-# Alert model
+# alert model
 # ---------------------------------------------------------------------------
 
 class Alert:
     """
-    A single security alert with full context.
+    a single security alert with full context.
 
-    Fields
+    fields
     ------
-    alert_id        : unique UUID string
-    source          : PRIMARY_ML / PRIMARY_RULE / SECONDARY_DRIFT / CORRELATED
-    severity        : LOW / MEDIUM / HIGH / CRITICAL
-    status          : OPEN / REVIEWED / CLOSED / ESCALATED
+    alert_id        : unique uuid string
+    source          : `PRIMARY_ML` / `PRIMARY_RULE` / `SECONDARY_DRIFT` / correlated
+    severity        : low / medium / high / critical
+    status          : open / reviewed / closed / escalated
     entity_name     : user or host the alert concerns
     entity_type     : 'user' / 'host'
     timestamp       : when the triggering event occurred
     detected_at     : when the alert was generated
-    anomaly_score   : ML score [0–1] (None for pure-rule alerts)
-    rule_score      : rule engine score [0–1] (None for pure-ML alerts)
+    anomaly_score   : ml score [0-1] (none for pure-rule alerts)
+    rule_score      : rule engine score [0-1] (none for pure-ml alerts)
     final_score     : combined score used for severity determination
     fired_rules     : list of rule dicts that triggered
     novelty_flags   : list of novelty signal strings
-    techniques      : MITRE ATT&CK technique IDs
-    tactics         : MITRE ATT&CK tactic names
+    techniques      : mitre att&ck technique ids
+    tactics         : mitre att&ck tactic names
     drift_level     : secondary model drift level (if correlated)
     drift_drivers   : top drift contributing features (if correlated)
     raw_event       : snapshot of the triggering event dict
@@ -154,7 +154,7 @@ class Alert:
             ]
         if "T1070.001" in techs:
             recs += [
-                "Audit log cleared — immediately capture remaining logs",
+                "Audit log cleared - immediately capture remaining logs",
                 "Check for lateral movement from this endpoint",
                 "Review backup/shadow copy logs",
             ]
@@ -201,18 +201,18 @@ class Alert:
 
 
 # ---------------------------------------------------------------------------
-# AlertGenerator
+# `AlertGenerator`
 # ---------------------------------------------------------------------------
 
 class AlertGenerator:
     """
-    Creates and manages alerts from primary ML + rule + secondary drift signals.
+    creates and manages alerts from primary ml + rule + secondary drift signals.
 
-    Parameters
+    parameters
     ----------
     alert_path          : path to .jsonl file for persistent alert storage
     dedup_window_minutes: suppress duplicate alerts within this window
-    ml_threshold        : primary ML score at which to generate an alert
+    ml_threshold        : primary ml score at which to generate an alert
     rule_threshold      : rule score at which to generate a rule alert
     """
 
@@ -229,43 +229,43 @@ class AlertGenerator:
         self.rule_threshold = rule_threshold
         self._alert_path_str = str(alert_path)
 
-        # In-memory dedup cache: dedup_key → last_detected_at datetime
+        # in-memory dedup cache: dedup_key → last_detected_at datetime
         self._dedup_cache: dict[str, datetime] = {}
 
-        # In-memory secondary drift state for cross-model correlation
-        # entity_name → latest DriftReport
+        # in-memory secondary drift state for cross-model correlation
+        # entity_name → latest `DriftReport`
         self._drift_state: dict[str, Any] = {}
 
-        # Alert counters for this session
+        # alert counters for this session
         self._counts = {"total": 0, "deduped": 0, "correlated": 0}
 
     # ------------------------------------------------------------------
-    # Primary model alert creation
+    # primary model alert creation
     # ------------------------------------------------------------------
 
     def process_primary_result(
         self,
         event:        dict,
-        ml_result:    dict,   # output of RealtimeScorer.score_event()
-        rule_result:  dict,   # output of RuleEngine.evaluate()
+        ml_result:    dict,   # output of `RealtimeScorer.score_event()`
+        rule_result:  dict,   # output of `RuleEngine.evaluate()`
     ) -> Alert | None:
         """
-        Decide whether to generate an alert from primary model outputs.
+        decide whether to generate an alert from primary model outputs.
 
-        Returns an Alert or None (if below threshold or deduplicated).
+        returns an alert or none (if below threshold or deduplicated).
         """
         ml_score   = ml_result.get("anomaly_score", 0.0)
         rule_score = rule_result.get("rule_score", 0.0)
         fired      = rule_result.get("fired_rules", [])
 
-        # Determine if we should alert
+        # determine if we should alert
         ml_fires   = ml_score   >= self.ml_threshold
         rule_fires = rule_score >= self.rule_threshold
 
         if not ml_fires and not rule_fires:
             return None
 
-        # Determine source
+        # determine source
         if ml_fires and rule_fires:
             source = "PRIMARY_ML+RULE"
         elif rule_fires:
@@ -273,7 +273,7 @@ class AlertGenerator:
         else:
             source = "PRIMARY_ML"
 
-        # Combined final score — take max, boosted if both fire
+        # combined final score - take max, boosted if both fire
         final = max(ml_score, rule_score)
         if ml_fires and rule_fires:
             final = min(final * 1.10, 1.0)   # 10% boost for double confirmation
@@ -299,10 +299,10 @@ class AlertGenerator:
                              if k not in ("Message",)},  # strip verbose fields
         )
 
-        # Cross-model correlation: check secondary drift state
+        # cross-model correlation: check secondary drift state
         alert = self._correlate_with_secondary(alert, entity_name)
 
-        # Deduplication
+        # deduplication
         if self._is_duplicate(alert):
             self._counts["deduped"] += 1
             return None
@@ -312,24 +312,24 @@ class AlertGenerator:
         return alert
 
     # ------------------------------------------------------------------
-    # Secondary model alert creation
+    # secondary model alert creation
     # ------------------------------------------------------------------
 
     def process_drift_report(self, report: Any) -> Alert | None:
         """
-        Create an alert from a secondary model DriftReport.
-        Also updates the drift state cache for cross-model correlation.
+        create an alert from a secondary model `DriftReport`.
+        also updates the drift state cache for cross-model correlation.
 
-        Parameters
+        parameters
         ----------
-        report : DriftReport object (from drift_comparator.py)
+        report : `DriftReport` object (from drift_comparator.py)
         """
         from drift_comparator import DRIFT_WATCH
 
-        # Always update state cache for correlation
+        # always update state cache for correlation
         self._drift_state[report.entity_name] = report
 
-        # Only alert if meaningfully drifting
+        # only alert if meaningfully drifting
         if report.drift_score < DRIFT_WATCH:
             return None
 
@@ -366,12 +366,12 @@ class AlertGenerator:
         return alert
 
     # ------------------------------------------------------------------
-    # Cross-model correlation
+    # cross-model correlation
     # ------------------------------------------------------------------
 
     def _correlate_with_secondary(self, alert: Alert, entity_name: str) -> Alert:
         """
-        If the secondary model has this entity at WATCH or above,
+        if the secondary model has this entity at watch or above,
         escalate the alert source and severity.
         """
         drift_report = self._drift_state.get(entity_name)
@@ -383,7 +383,7 @@ class AlertGenerator:
             alert.source      = "CORRELATED"
             alert.drift_level = drift_level
             alert.drift_drivers = getattr(drift_report, "contributing", [])[:3]
-            # Escalate severity by one level
+            # escalate severity by one level
             sev_order = ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
             idx = sev_order.index(alert.severity)
             alert.severity = sev_order[min(idx + 1, 3)]
@@ -393,7 +393,7 @@ class AlertGenerator:
         return alert
 
     # ------------------------------------------------------------------
-    # Storage
+    # storage
     # ------------------------------------------------------------------
 
     def _store(self, alert: Alert) -> None:
@@ -409,7 +409,7 @@ class AlertGenerator:
         return (datetime.now(timezone.utc) - last) < self.dedup_window
 
     # ------------------------------------------------------------------
-    # Query
+    # query
     # ------------------------------------------------------------------
 
     def load_alerts(
@@ -420,14 +420,14 @@ class AlertGenerator:
         last_n:    int | None = None,
     ) -> list[dict]:
         """
-        Load and optionally filter alerts from the persistent store.
+        load and optionally filter alerts from the persistent store.
 
-        Parameters
+        parameters
         ----------
         severity : filter to this severity level (or above if prefixed with +)
-        status   : filter to this status (OPEN / REVIEWED / CLOSED)
+        status   : filter to this status (open / reviewed / closed)
         entity   : filter to this entity_name
-        last_n   : return only the last N alerts
+        last_n   : return only the last n alerts
         """
         if not self.alert_path.exists():
             return []
@@ -459,7 +459,7 @@ class AlertGenerator:
         return alerts
 
     def summary(self) -> dict:
-        """Session statistics."""
+        """session statistics."""
         return {
             "total_alerts":       self._counts["total"],
             "deduped_suppressed": self._counts["deduped"],

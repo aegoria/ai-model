@@ -1,26 +1,26 @@
 """
 log_store.py
 ------------
-Persistent log store for accumulating audit events across many files/days.
+persistent log store for accumulating audit events across many files/days.
 
-Why Parquet?
-  - Columnar format: loading only the columns you need is 10-100× faster
-    than CSV for wide event DataFrames.
-  - Snappy compression reduces disk by ~3-5× vs raw JSON.
-  - Native pandas read with predicate pushdown (date-range filters).
+why parquet?
+  - columnar format: loading only the columns you need is 10-100× faster
+    than csv for wide event `DataFrames`.
+  - snappy compression reduces disk by ~3-5× vs raw json.
+  - native pandas read with predicate pushdown (date-range filters).
 
-Directory layout
+directory layout
 ----------------
   store_root/
     2024-01-15/events.parquet
     2024-01-16/events.parquet
     ...
-    baseline/          ← rolling N-day baseline used for model training
+    baseline/          ← rolling n-day baseline used for model training
       baseline.parquet
 
-Usage
+usage
 -----
-  store = LogStore("./log_store")
+  store = `LogStore`("./log_store")
   store.ingest("logs/audit_20240116.json")   # auto-partitions by date
   baseline = store.get_baseline(days=7)      # last 7 days
   live      = store.get_today()              # today's events so far
@@ -38,13 +38,13 @@ import pandas as pd
 
 
 # ---------------------------------------------------------------------------
-# Constants
+# constants
 # ---------------------------------------------------------------------------
 
 _FILE_EXT = ".csv"
 _DATE_FMT         = "%Y-%m-%d"
 
-# Columns always kept regardless of source schema — keeps Parquet files lean
+# columns always kept regardless of source schema - keeps parquet files lean
 _CORE_COLUMNS = [
     "timestamp", "event_id", "computer", "channel", "level", "source_name",
     "SubjectUserName", "TargetUserName", "NewProcessName", "ParentProcessName",
@@ -53,20 +53,20 @@ _CORE_COLUMNS = [
 
 
 # ---------------------------------------------------------------------------
-# LogStore
+# `LogStore`
 # ---------------------------------------------------------------------------
 
 class LogStore:
     """
-    Append-only log store that partitions events by UTC date.
+    append-only log store that partitions events by utc date.
 
-    Parameters
+    parameters
     ----------
     root : str
-        Directory where partitioned Parquet files are stored.
+        directory where partitioned parquet files are stored.
     keep_all_columns : bool
-        If True, store every column from the source log.
-        If False (default), store only _CORE_COLUMNS to save disk.
+        if true, store every column from the source log.
+        if false (default), store only _core_columns to save disk.
     """
 
     def __init__(self, root: str = "./log_store", keep_all_columns: bool = False):
@@ -75,17 +75,17 @@ class LogStore:
         self.root.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------
-    # Ingestion
+    # ingestion
     # ------------------------------------------------------------------
 
     def ingest(self, source: str | pd.DataFrame) -> int:
         """
-        Parse and store a log file or DataFrame.
+        parse and store a log file or `DataFrame`.
 
-        Automatically partitions events into per-day Parquet files.
-        Events with missing timestamps are dropped.
+        automatically partitions events into per-day parquet files.
+        events with missing timestamps are dropped.
 
-        Returns
+        returns
         -------
         int : number of events stored
         """
@@ -116,7 +116,7 @@ class LogStore:
         return len(df)
 
     # ------------------------------------------------------------------
-    # Retrieval
+    # retrieval
     # ------------------------------------------------------------------
 
     def get_date_range(
@@ -125,11 +125,11 @@ class LogStore:
         end:   str | datetime,
     ) -> pd.DataFrame:
         """
-        Load events between start and end dates (inclusive).
+        load events between start and end dates (inclusive).
 
-        Parameters
+        parameters
         ----------
-        start / end : 'YYYY-MM-DD' string or datetime object
+        start / end : 'yyyy-mm-dd' string or datetime object
         """
         start_dt = _parse_date(start)
         end_dt   = _parse_date(end)
@@ -153,8 +153,8 @@ class LogStore:
 
     def get_baseline(self, days: int = 7) -> pd.DataFrame:
         """
-        Return the last `days` days of events as a baseline DataFrame.
-        Excludes today (live data only goes in today's partition).
+        return the last `days` days of events as a baseline `DataFrame`.
+        excludes today (live data only goes in today's partition).
         """
         today     = datetime.now(timezone.utc).date()
         end_date  = today - timedelta(days=1)
@@ -165,12 +165,12 @@ class LogStore:
         )
 
     def get_today(self) -> pd.DataFrame:
-        """Return all events ingested today."""
+        """return all events ingested today."""
         today = datetime.now(timezone.utc).date().strftime(_DATE_FMT)
         return self.get_date_range(today, today)
 
     def available_dates(self) -> list[str]:
-        """List all partition dates available in the store."""
+        """list all partition dates available in the store."""
         dirs = sorted([
             p.name for p in self.root.iterdir()
             if p.is_dir() and (p / "events.csv").exists()
@@ -178,7 +178,7 @@ class LogStore:
         return dirs
 
     def store_size_mb(self) -> float:
-        """Total on-disk size of all Parquet partitions in MB."""
+        """total on-disk size of all parquet partitions in mb."""
         total = sum(
             p.stat().st_size
             for p in self.root.rglob("*.csv")
@@ -186,7 +186,7 @@ class LogStore:
         return round(total / 1_048_576, 2)
 
     def stats(self) -> pd.DataFrame:
-        """Per-day event count and file size summary."""
+        """per-day event count and file size summary."""
         rows = []
         for date_str in self.available_dates():
             path = self.root / date_str / "events.csv"
@@ -199,13 +199,13 @@ class LogStore:
         return pd.DataFrame(rows)
 
     # ------------------------------------------------------------------
-    # Internal helpers
+    # internal helpers
     # ------------------------------------------------------------------
 
     def _load_source(self, source: str | pd.DataFrame) -> pd.DataFrame:
         if isinstance(source, pd.DataFrame):
             return source.copy()
-        # Inline NDJSON parse (mirrors parse_logs.py logic)
+        # inline ndjson parse (mirrors parse_logs.py logic)
         with open(source, "r", encoding="utf-8") as f:
             raw = f.read()
         lines = [l for l in raw.splitlines() if l.strip()]
@@ -220,7 +220,7 @@ class LogStore:
         return pd.DataFrame(recs)
 
     def _normalise(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Standardise column names and types."""
+        """standardise column names and types."""
         rename = {
             "EventID":     "event_id",
             "TimeCreated": "timestamp",
@@ -245,7 +245,7 @@ class LogStore:
         if not self.keep_all_columns:
             keep = [c for c in _CORE_COLUMNS if c in df.columns]
             extra = [c for c in df.columns if c not in keep]
-            # Also keep any event-data columns not in core list
+            # also keep any event-data columns not in core list
             keep += extra[:20]   # cap to avoid bloat
             df = df[list(dict.fromkeys(keep))]
 
@@ -253,7 +253,7 @@ class LogStore:
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# helpers
 # ---------------------------------------------------------------------------
 
 def _parse_date(d: str | datetime) -> datetime:

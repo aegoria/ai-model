@@ -6,12 +6,12 @@ import os
 
 
 # ---------------------------------------------------------------------------
-# EVTX parser (original)
+# evtx parser (original)
 # ---------------------------------------------------------------------------
 
 def parse_evtx(filepath):
     """
-    Reads a .evtx file and returns a DataFrame of raw event dictionaries.
+    reads a .evtx file and returns a `DataFrame` of raw event dictionaries.
     """
     records = []
     with evtx.Evtx(filepath) as log:
@@ -46,22 +46,22 @@ def parse_evtx(filepath):
 
 
 # ---------------------------------------------------------------------------
-# JSON / NDJSON audit-log parser (new)
+# json / ndjson audit-log parser (new)
 # ---------------------------------------------------------------------------
 
 def parse_json(filepath):
     """
-    Reads a JSON audit-log file and returns a DataFrame.
+    reads a json audit-log file and returns a `DataFrame`.
 
-    Supports three common layouts automatically:
-      1. Newline-delimited JSON (NDJSON) — one JSON object per line.
-         e.g. {"EventID":4688,...}
-              {"EventID":4624,...}
+    supports three common layouts automatically:
+      1. newline-delimited json (ndjson) - one json object per line.
+         e.g. {"`EventID`":4688,...}
+              {"`EventID`":4624,...}
 
-      2. A single JSON array at the top level.
-         e.g. [{"EventID":4688,...}, {"EventID":4624,...}]
+      2. a single json array at the top level.
+         e.g. [{"`EventID`":4688,...}, {"`EventID`":4624,...}]
 
-      3. A wrapper object whose value is an NDJSON blob (e.g. Invoke-AtomicTest
+      3. a wrapper object whose value is an ndjson blob (e.g. invoke-`AtomicTest`
          output where stdout contains the real log lines).
          e.g. {"returncode":0,"stdout":"{...}\\r\\n{...}","stderr":""}
     """
@@ -72,7 +72,7 @@ def parse_json(filepath):
 
     df = pd.DataFrame(records)
 
-    # Normalise the most common field names to consistent lowercase aliases
+    # normalise the most common field names to consistent lowercase aliases
     # so the rest of the pipeline can rely on them regardless of source format.
     column_map = {
         "EventID":     "event_id",
@@ -86,7 +86,7 @@ def parse_json(filepath):
     }
     df = df.rename(columns={k: v for k, v in column_map.items() if k in df.columns})
 
-    # If both TimeCreated and @timestamp mapped to "timestamp", keep first non-null
+    # if both `TimeCreated` and @timestamp mapped to "timestamp", keep first non-null
     if df.columns.duplicated().any():
         df = df.loc[:, ~df.columns.duplicated()]
 
@@ -95,11 +95,11 @@ def parse_json(filepath):
 
 def _parse_json_content(raw: str) -> list:
     """
-    Try each supported layout in order and return a list of dicts.
+    try each supported layout in order and return a list of dicts.
     """
     raw = raw.strip()
 
-    # --- Layout 2: single JSON array ---
+    # --- layout 2: single json array ---
     if raw.startswith("["):
         try:
             data = json.loads(raw)
@@ -108,7 +108,7 @@ def _parse_json_content(raw: str) -> list:
         except json.JSONDecodeError:
             pass
 
-    # --- Layout 1 & 3: line-by-line ---
+    # --- layout 1 & 3: line-by-line ---
     lines = [l for l in raw.splitlines() if l.strip()]
     records = []
     malformed = 0
@@ -124,7 +124,7 @@ def _parse_json_content(raw: str) -> list:
         if not isinstance(obj, dict):
             continue
 
-        # Layout 3 detection: wrapper object with an NDJSON "stdout" field
+        # layout 3 detection: wrapper object with an ndjson "stdout" field
         if set(obj.keys()) <= {"returncode", "stdout", "stderr"} and "stdout" in obj:
             inner_records = _parse_json_content(obj["stdout"])
             records.extend(inner_records)
@@ -138,13 +138,13 @@ def _parse_json_content(raw: str) -> list:
 
 
 # ---------------------------------------------------------------------------
-# Unified entry point
+# unified entry point
 # ---------------------------------------------------------------------------
 
 def parse_log(filepath):
     """
-    Auto-detects the file format (.evtx or .json/.ndjson/.log) and returns
-    a normalised DataFrame.
+    auto-detects the file format (.evtx or .json/.ndjson/.log) and returns
+    a normalised `DataFrame`.
     """
     ext = os.path.splitext(filepath)[1].lower()
     if ext == ".evtx":
@@ -161,17 +161,17 @@ def parse_log(filepath):
 
 
 # ---------------------------------------------------------------------------
-# Run
+# run
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     import sys
 
-    # Accept a filepath argument or fall back to a sensible default
+    # accept a filepath argument or fall back to a sensible default
     if len(sys.argv) > 1:
         filepath = sys.argv[1]
     else:
-        # Change these defaults to match your environment
+        # change these defaults to match your environment
         filepath = "Security.evtx"
 
     print(f"Parsing {filepath} ...")
