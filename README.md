@@ -1,103 +1,69 @@
-<div align="center">
-
 # ai-model
 
-**the analysis layer of [aegoria](https://github.com/aegoria)**
+the machine learning part of [aegoria](https://github.com/aegoria). it takes the report produced by [aegoria-rust](https://github.com/aegoria/aegoria-rust), scores each event, checks it against a set of detection rules, and returns a verdict with alerts. this repo also contains the script that runs the whole pipeline end to end.
 
-a second, learning pass over what the rust engine found, plus the orchestrator that runs the whole pipeline.
+## what's in here
 
-![python](https://img.shields.io/badge/python-3.10%2B-141412?style=flat-square&labelColor=0b0b0a)
-![fastapi](https://img.shields.io/badge/api-fastapi-141412?style=flat-square&labelColor=0b0b0a)
-![sklearn](https://img.shields.io/badge/ml-scikit--learn-141412?style=flat-square&labelColor=0b0b0a)
-![mitre](https://img.shields.io/badge/mitre%20att%26ck-18%20rules-e0623a?style=flat-square&labelColor=0b0b0a)
-![port](https://img.shields.io/badge/port-5001-141412?style=flat-square&labelColor=0b0b0a)
+**event scoring.** every event becomes a 29 value feature vector and is scored by two models: an isolation forest and an online one class svm that keeps learning as events come in. a rule engine with 18 mitre att&ck based rules runs alongside them, and alerts are raised when either side is confident enough. repeated alerts are merged.
 
-</div>
+**model integrity check.** an online model can be slowly pushed off course by someone feeding it crafted events. a second model runs weekly and looks for signs of that, using canary events and a few statistical tests on what the primary model has learned.
 
----
+**the pipeline script.** `run_aegoria_demo.py` asks the rust engine for a report, sends it to the ai service, merges the two results, stores the outcome in the dashboard and writes a pdf.
 
-## what it does
+## setup
 
-the rust engine catches the clear cut patterns. this repo goes further, in three parts:
-
-| part | what it does |
-| :-- | :-- |
-| **threat detection** | scores every event in real time with an isolation forest and an online one class svm, and checks it against 18 deterministic mitre att&ck rules. alerts are deduplicated and correlated. |
-| **model integrity** | a secondary model audits the primary one weekly with canary events, statistical tests and buffer inspection, to catch an attacker slowly feeding it poisoned data. |
-| **orchestration** | `pipeline_orchestrator.py` drives the full pipeline across all three services and writes the final pdf. |
-
----
-
-## the pipeline it runs
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant o as orchestrator
-    participant r as aegoria-rust :3000
-    participant a as ai service :5001
-    participant d as dashboard api :3001
-    o->>r: get /health, a, d (preflight)
-    o->>r: post /scan, get /report
-    Note over o,r: no api? runs aegoria-rust demo instead
-    o->>a: post /analyze (rust report)
-    a-->>o: score, verdict, mitre, alerts
-    o->>o: merge rust + ai
-    o->>d: post /reports (x-aegoria-token)
-    o->>o: reports/aegoria_final_report.pdf
-```
-
----
-
-## quick start
+python 3.10 or newer.
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env              # set AEGORIA_INGEST_TOKEN to the dashboard's value
+cp .env.example .env
+```
 
-# the ai service
+in `.env`, set `AEGORIA_INGEST_TOKEN` to the same value the dashboard backend uses. without it the dashboard will refuse the report (the pdf is still written).
+
+## running
+
+start the ai service:
+
+```bash
 python -m uvicorn drift_detector.api_server:app --port 5001
+```
 
-# the full pipeline, from this folder
+then run the pipeline from this folder:
+
+```bash
 python run_aegoria_demo.py --demo
 ```
 
-| flag | effect |
+`--demo` runs the rust engine's demo command directly on its sample logs, so the rust api doesn't need to be up. it does need the rust binary to be built once (`cargo build` in `aegoria-rust`), and it expects `aegoria-rust` to sit next to this folder.
+
+other options:
+
+| option | what it does |
 | :-- | :-- |
-| `--demo` | runs the rust demo binary on its bundled dataset, so no live logs or rust api are needed (build it once with `cargo build`) |
-| `--skip-scan` | reads the last rust report without starting a new scan |
-| `--report-file path.json` | analyzes a saved rust report instead of calling the engine |
-| `--rust-url`, `--ai-url`, `--dashboard-url` | point at services elsewhere |
-| `--pdf-output path.pdf` | write the pdf somewhere else |
+| `--skip-scan` | use the rust engine's last report instead of starting a new scan |
+| `--report-file report.json` | analyze a report saved earlier |
+| `--rust-url`, `--ai-url`, `--dashboard-url` | use services running somewhere else |
+| `--pdf-output file.pdf` | write the pdf somewhere other than `reports/` |
 
-the orchestrator expects the repos side by side (`aegoria-rust` next to `ai-model`). if the dashboard is down or the token is wrong it says so and still writes the pdf.
-
----
+the script checks each service first and tells you which ones are down. if the dashboard is unreachable it carries on and still produces the pdf.
 
 ## configuration
 
-the orchestrator reads environment variables, or a `.env` file in this folder. real environment variables win.
+read from the environment or from `.env` in this folder (the environment takes priority):
 
-| variable | default | meaning |
-| :-- | :-- | :-- |
-| `AEGORIA_RUST_URL` | `http://localhost:3000` | rust engine |
-| `AEGORIA_AI_URL` | `http://localhost:5001` | ai service |
-| `AEGORIA_DASHBOARD_URL` | `http://localhost:3001` | dashboard api |
-| `AEGORIA_INGEST_TOKEN` | empty | shared secret, must match the dashboard backend |
+| variable | default |
+| :-- | :-- |
+| `AEGORIA_RUST_URL` | `http://localhost:3000` |
+| `AEGORIA_AI_URL` | `http://localhost:5001` |
+| `AEGORIA_DASHBOARD_URL` | `http://localhost:3001` |
+| `AEGORIA_INGEST_TOKEN` | not set |
 
----
+## the api
 
-## api
+`GET /health` returns the service name and model version.
 
-| method | path | does |
-| :-: | :-- | :-- |
-| `get` | `/health` | status, service name, model version |
-| `post` | `/analyze` | takes a rust security report, returns the ai analysis |
-
-`/analyze` accepts up to 20,000 timeline events (413 above that) and keeps unknown report fields, so the rust report can grow without breaking it.
-
-<details>
-<summary>response</summary>
+`POST /analyze` takes a rust report and returns something like:
 
 ```json
 {
@@ -107,46 +73,41 @@ the orchestrator reads environment variables, or a `.env` file in this folder. r
   "primary_mitre_technique": "T1110",
   "explanation": "analyzed 255 telemetry events. 15 alert(s) generated...",
   "top_attack_vectors": ["brute_force_attack", "privilege_escalation"],
-  "alerts": ["..."],
+  "alerts": [],
   "model_version": "1.0.0"
 }
 ```
 
-</details>
+reports with more than 20,000 timeline events are rejected with a 413.
 
----
-
-## direct use
+## using the engine on its own
 
 ```bash
-python drift_detector/unified_engine.py --daily logs/sample.json   # score one log file
-python drift_detector/unified_engine.py --weekly                   # run the integrity audit
-python drift_detector/unified_engine.py --alerts --severity high   # list alerts
-python drift_detector/unified_engine.py --status                   # model health
+python drift_detector/unified_engine.py --daily logs/sample.json
+python drift_detector/unified_engine.py --weekly
+python drift_detector/unified_engine.py --alerts --severity high
+python drift_detector/unified_engine.py --status
 ```
 
-the service keeps model state in `drift_detector/primary_health/`, `drift_detector/scored_output/` and `drift_detector/alerts.jsonl` (the cli uses the same names in the current folder, or `--health-dir`, `--output-dir`, `--alert-path`). all of it is rebuilt on first run and ignored by git. alerts are deduplicated across runs, so stop the service and delete them for a clean slate.
+## model state
 
----
+the service saves what it has learned in `drift_detector/primary_health/`, `drift_detector/scored_output/` and `drift_detector/alerts.jsonl`. these are created on first run and are not committed. because alerts are deduplicated across runs, running the same report twice gives no new alerts the second time. to start fresh, stop the service and delete those three.
 
-## layout
+## files worth knowing
 
-| file | role |
+| file | purpose |
 | :-- | :-- |
 | `run_aegoria_demo.py` | entry point for the full pipeline |
-| `drift_detector/pipeline_orchestrator.py` | the pipeline steps, preflight and merge |
-| `drift_detector/api_server.py` | fastapi service |
-| `drift_detector/rust_adapter.py` | maps rust telemetry fields to model features |
-| `drift_detector/unified_engine.py` | runs primary and secondary models, plus its own cli |
-| `drift_detector/primary/realtime_scorer.py` | two layer ml scoring, 29 features per event |
-| `drift_detector/primary/rule_engine.py` | the 18 mitre att&ck rules |
-| `drift_detector/primary/alert_generator.py` | alert creation, dedup and correlation |
-| `drift_detector/secondary/poison_detector.py` | weekly integrity audit, 4 independent tests |
-| `drift_detector/report_pdf.py` | the pdf report |
-| `drift_detector/pipeline.py` | standalone four detector drift model, see [architecture](drift_detector/ARCHITECTURE.md) |
+| `drift_detector/pipeline_orchestrator.py` | the pipeline steps |
+| `drift_detector/api_server.py` | the fastapi service |
+| `drift_detector/rust_adapter.py` | converts rust events into model input |
+| `drift_detector/unified_engine.py` | ties the primary and secondary models together |
+| `drift_detector/primary/` | scorer, rule engine, alert handling |
+| `drift_detector/secondary/poison_detector.py` | the weekly integrity check |
+| `drift_detector/report_pdf.py` | pdf output |
 
----
+`drift_detector/pipeline.py` is a separate drift model built from four smaller detectors, used by `batch_runner.py` and `baseline_profiler.py` for offline analysis of windows audit logs. the live service doesn't use it. [architecture.md](drift_detector/ARCHITECTURE.md) describes how it works.
 
-## stack
+## limitations
 
-python, fastapi, scikit-learn, pandas, numpy, scipy, httpx, reportlab. online learning updates the model on every event.
+the models start untrained and learn from what they see, so the first runs are noisy. the rules and features were tuned on our sample data, not on real production logs.
