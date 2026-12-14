@@ -234,8 +234,7 @@ RULES: list[Rule] = [
         match       = lambda e: (
             _eid(e) == 13 and   # sysmon registry value set
             _re_search(r"\\software\\microsoft\\windows\\currentversion\\run", 
-                       str(event.get("TargetObject", "") or "").lower()
-                       if (event := e) else "")
+                       str(e.get("TargetObject", "") or "").lower())
         ),
     ),
 
@@ -246,7 +245,9 @@ RULES: list[Rule] = [
         technique   = "T1078",
         tactic      = "Privilege Escalation",
         severity    = "MEDIUM",
-        score_floor = 0.55,
+        # below the alert threshold on purpose: administrators do this all day. it adds context
+        # when something else about the event is unusual
+        score_floor = 0.45,
         description = "Account logged on with special/administrative privileges (Event 4672).",
         match       = lambda e: _eid(e) == 4672,
     ),
@@ -272,7 +273,7 @@ RULES: list[Rule] = [
         description = "Process accessing lsass.exe - credential dumping indicator (Mimikatz, procdump, etc.).",
         match       = lambda e: (
             _re_search(r"lsass", _cmd(e) + _proc(e)) and
-            not _re_search(r"antivirus|defender|protection", _proc(_parent(e) if False else e))
+            not _re_search(r"antivirus|defender|protection", _proc(e))
         ),
     ),
 
@@ -292,8 +293,9 @@ RULES: list[Rule] = [
         tactic      = "Credential Access",
         severity    = "HIGH",
         score_floor = 0.78,
-        description = "Failed authentication event - monitor for burst patterns.",
-        match       = lambda e: _eid(e) in {4625, 4771},
+        description = "Many failed logins from one source within ten minutes.",
+        # one failure is a typo. the engine counts recent ones per source and passes the number in
+        match       = lambda e: _eid(e) in {4625, 4771} and int(e.get("_recent_failures") or 0) >= 5,
     ),
 
     # ── discovery ─────────────────────────────────────────────────────────
@@ -374,7 +376,8 @@ class RuleEngine:
     """
 
     def __init__(self, rules: list[Rule] | None = None):
-        self.rules = rules or RULES
+        # a copy, so add_rule on one engine does not change every other one
+        self.rules = list(RULES if rules is None else rules)
 
     def evaluate(self, event: dict) -> dict:
         """
@@ -407,8 +410,8 @@ class RuleEngine:
             "fired_rules":      fired,
             "rule_count":       len(fired),
             "highest_severity": highest if fired else None,
-            "techniques":       list({r["technique"] for r in fired}),
-            "tactics":          list({r["tactic"] for r in fired}),
+            "techniques":       sorted({r["technique"] for r in fired}),
+            "tactics":          sorted({r["tactic"] for r in fired}),
         }
 
     def add_rule(self, rule: Rule) -> None:

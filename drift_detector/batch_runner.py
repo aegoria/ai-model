@@ -43,7 +43,7 @@ import pandas as pd
 # add drift_detector package root to path
 sys.path.insert(0, os.path.dirname(__file__))
 
-from drift_detector.log_store  import LogStore
+from log_store  import LogStore
 from pipeline   import DriftDetectionPipeline
 
 

@@ -20,9 +20,14 @@ scored_output/
 # generated data and reports
 *.json
 *.csv
+!tests/fixtures/*.json
 reports/*.pdf
+!reports/aegoria_final_report.pdf
 
 # secrets
 .env
 .env.*
 !.env.example
+
+# local tools
+.pytest_cache/

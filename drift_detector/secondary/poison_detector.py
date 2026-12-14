@@ -79,8 +79,6 @@ rollback strategy
 from __future__ import annotations
 
 import json
-import os
-import pickle
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -227,8 +225,18 @@ class PoisonDetector:
         findings = []
         actions  = []
 
+        # a reference taken from an untrained model would make every later one look fine
+        if not self.health.scorer.ready:
+            result = PoisonAuditResult(
+                audit_date=today, verdict="CLEAN", poison_score=0.0, canary_trend_signal=0.0,
+                suppression_signal=0.0, contamination_signal=0.0, sensitivity_delta_signal=0.0,
+                findings=["The model is still learning what is normal, nothing to audit yet."],
+            )
+            self._append_audit_log(result)
+            return result
+
         # ── save a reference snapshot on first ever run ────────────────
-        if not self.ref_snapshot_path.exists():
+        if not self._load_reference():
             self.health.take_snapshot("reference")
             # save a separate reference copy that we never overwrite
             self.health.scorer.save(str(self.ref_snapshot_path))
@@ -275,6 +283,11 @@ class PoisonDetector:
             0.15 * sig4
         )
 
+        # the other signals need days of history and can only hint. a model that no longer
+        # recognizes known attacks is proof on its own, whatever the average says
+        if sig4 >= 0.8:
+            poison_score = max(poison_score, VERDICT_SUSPICIOUS)
+
         # ── verdict ───────────────────────────────────────────────────
         if poison_score >= VERDICT_POISONED:
             verdict = "POISONED"
@@ -304,7 +317,7 @@ class PoisonDetector:
             success   = self.health.rollback(snapshot_index=clean_idx)
             if success:
                 rollback_triggered = True
-                rollback_snapshot  = self.health._snapshots[clean_idx][1]
+                rollback_snapshot  = self.health._snapshots[max(clean_idx, -len(self.health._snapshots))][1]
                 actions.append(f"Primary model ROLLED BACK to pre-poisoning snapshot")
             else:
                 actions.append("Rollback attempted but no valid snapshot found - manual intervention required")
@@ -541,34 +554,15 @@ class PoisonDetector:
         """
         from primary.model_health import CANARY_EVENTS
 
-        # load reference scorer lazily
-        if self._ref_scorer is None:
-            if not self.ref_snapshot_path.exists():
-                findings.append("Sensitivity delta: no reference snapshot found.")
-                return 0.0
-            try:
-                from primary.realtime_scorer import RealtimeScorer
-                self._ref_scorer = RealtimeScorer.load(str(self.ref_snapshot_path))
-            except Exception as e:
-                findings.append(f"Sensitivity delta: failed to load reference - {e}")
-                return 0.0
+        if not self._load_reference():
+            findings.append("Sensitivity delta: no usable reference snapshot.")
+            return 0.0
 
-        # score canaries on both models
-        current_scores  = []
-        reference_scores = []
+        def canary_scores(scorer) -> list[float]:
+            return [scorer.score_event(e, learn=False)["anomaly_score"] for e in CANARY_EVENTS]
 
-        for event in CANARY_EVENTS:
-            # current model - don't update its state
-            was_frozen = self.health.scorer._frozen
-            self.health.scorer._frozen = True
-            cur = self.health.scorer.score_event(event)["anomaly_score"]
-            self.health.scorer._frozen = was_frozen
-            current_scores.append(cur)
-
-            # reference model - always frozen for scoring only
-            self._ref_scorer._frozen = True
-            ref = self._ref_scorer.score_event(event)["anomaly_score"]
-            reference_scores.append(ref)
+        current_scores   = canary_scores(self.health.scorer)
+        reference_scores = canary_scores(self._ref_scorer)
 
         cur_mean = float(np.mean(current_scores))
         ref_mean = float(np.mean(reference_scores))
@@ -594,6 +588,16 @@ class PoisonDetector:
         # normalise: delta of 0.25 → signal of 1.0
         signal = float(np.clip(delta / 0.25, 0.0, 1.0))
         return signal
+
+    def _load_reference(self) -> bool:
+        """false when there is no reference, or it was saved by an older version."""
+        if self._ref_scorer is None and self.ref_snapshot_path.exists():
+            from primary.realtime_scorer import RealtimeScorer
+            try:
+                self._ref_scorer = RealtimeScorer.load(str(self.ref_snapshot_path))
+            except Exception as e:
+                print(f"  [PoisonDetector] reference snapshot unusable: {e}")
+        return self._ref_scorer is not None
 
     # ------------------------------------------------------------------
     # rollback point selection
