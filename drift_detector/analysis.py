@@ -336,16 +336,20 @@ class Analyst:
             return result
 
     def _maybe_save(self) -> None:
-        if self._unsaved and time.monotonic() - self._saved_at >= SAVE_EVERY_SECONDS:
+        # the first time the model can judge anything, its self test should not wait
+        if self._untested() or (self._unsaved and time.monotonic() - self._saved_at >= SAVE_EVERY_SECONDS):
             self.save()
 
-    def save(self) -> None:
-        health = self.engine.health
-        self.engine._save_scorer(health.health_dir)
-        self._unsaved, self._saved_at = 0, time.monotonic()
+    def _untested(self) -> bool:
         today = datetime.now(timezone.utc).date().isoformat()
-        if self.engine.scorer.ready and not any(e.get("date") == today for e in health.get_canary_ledger(1)):
-            health.daily_check()
+        ledger = self.engine.health.get_canary_ledger(1)
+        return self.engine.scorer.ready and not any(e.get("date") == today for e in ledger)
+
+    def save(self) -> None:
+        self.engine._save_scorer(self.engine.health.health_dir)
+        self._unsaved, self._saved_at = 0, time.monotonic()
+        if self._untested():
+            self.engine.health.daily_check()
 
 
 def _merge_reasons(lists, limit: int = 4) -> list[dict]:

@@ -5,6 +5,8 @@ RUN pip install --no-cache-dir -r requirements.txt && useradd --system --uid 100
     && mkdir /state && chown aegoria /state
 COPY drift_detector ./drift_detector
 COPY run_aegoria_demo.py .
+# a private checkout has folders only its owner can open, and COPY keeps that
+RUN chmod -R a+rX /app
 USER aegoria
 # what the model has learned. mount a volume here to keep it
 ENV AEGORIA_AI_STATE=/state PYTHONUNBUFFERED=1

@@ -74,7 +74,8 @@ def test_api(tmp_path, demo_report):
         assert client.get("/health").json()["model"] == "learning"
         assert client.post("/analyze", json=demo_report).json()["events_analyzed"] > 200
         assert client.get("/health").json()["model"] == "ready"
-        assert client.get("/model/status").json()["ready"]
+        status = client.get("/model/status").json()
+        assert status["ready"] and status["latest_status"] == "HEALTHY"
         assert client.post("/model/audit").json()["verdict"] == "CLEAN"
         too_many = {"attack_timeline": {"events": [{}] * 20_001}}
         assert client.post("/analyze", json=too_many).status_code == 413
