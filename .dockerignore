@@ -1,0 +1,12 @@
+.git
+.github
+.venv
+tests
+reports
+__pycache__
+**/__pycache__
+.env
+drift_detector/primary_health
+drift_detector/scored_output
+*.jsonl
+*.pkl

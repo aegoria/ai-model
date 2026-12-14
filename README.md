@@ -4,11 +4,15 @@ the machine learning part of [aegoria](https://github.com/aegoria). it takes the
 
 ## what's in here
 
-**event scoring.** every event becomes a 29 value feature vector and is scored by two models: an isolation forest and an online one class svm that keeps learning as events come in. a rule engine with 18 mitre att&ck based rules runs alongside them, and alerts are raised when either side is confident enough. repeated alerts are merged.
+**a second opinion.** the rust engine knows attack patterns, so it can say what happened. the models here know what is normal on this system, so they can say how unusual it was. every finding of the engine becomes an alert with both views, and events the models find strange although no rule matched become alerts of their own.
 
-**model integrity check.** an online model can be slowly pushed off course by someone feeding it crafted events. a second model runs weekly and looks for signs of that, using canary events and a few statistical tests on what the primary model has learned.
+**event scoring.** every event becomes 29 numbers (kind of event, command line, time, what is new, how busy it is) and is judged by three layers: an isolation forest, a one class svm that keeps learning, and a plain measure of how far the strangest values are from their usual level. the third one matters: a value that was always zero in training gives the other two nothing to compare with. each score comes with its reasons, like "suspicious words" or "new user on this host". nothing leaves your machine, there is no external api.
 
-**the pipeline script.** `run_aegoria_demo.py` asks the rust engine for a report, sends it to the ai service, merges the two results, stores the outcome in the dashboard and writes a pdf.
+**rules.** 20 mitre att&ck based rules, mostly for windows events. they catch what the engine, which reads linux logs, has no rule for.
+
+**it doesn't learn from attacks.** an online model can be pushed off course by feeding it crafted events until they look normal. evidence of findings and everything a rule objects to is judged but never learned. as a second line of defence the model is regularly tested on 15 known attacks, and if it stops recognizing them, learning is frozen.
+
+**the pipeline script.** `run_aegoria_demo.py` connects the three services, once or continuously.
 
 ## setup
 
@@ -29,24 +33,26 @@ start the ai service:
 python -m uvicorn drift_detector.api_server:app --port 5001
 ```
 
-then run the pipeline from this folder:
+then, from this folder:
 
 ```bash
-python run_aegoria_demo.py --demo
+python run_aegoria_demo.py --demo     # sample logs, once
+python run_aegoria_demo.py            # scan the engine's configured logs, once
+python run_aegoria_demo.py --watch    # follow them live until you press ctrl c
 ```
 
-`--demo` runs the rust engine's demo command directly on its sample logs, so the rust api doesn't need to be up. it does need the rust binary to be built once (`cargo build` in `aegoria-rust`), and it expects `aegoria-rust` to sit next to this folder.
+`--demo` runs the engine's binary directly, so its api doesn't need to be up. build it once with `cargo build --release` and keep `aegoria-rust` next to this folder, or point `AEGORIA_RUST_BIN` at it.
 
-other options:
+`--watch` waits for the engine to see something new, analyzes it and updates the same live report in the dashboard, usually within a second. it survives restarts of the other services: an update only counts as done once the dashboard has stored it.
 
 | option | what it does |
 | :-- | :-- |
-| `--skip-scan` | use the rust engine's last report instead of starting a new scan |
+| `--skip-scan` | use the engine's last report instead of starting a new scan |
 | `--report-file report.json` | analyze a report saved earlier |
 | `--rust-url`, `--ai-url`, `--dashboard-url` | use services running somewhere else |
-| `--pdf-output file.pdf` | write the pdf somewhere other than `reports/` |
+| `--pdf-output file.pdf`, `--no-pdf` | write the pdf somewhere other than `reports/`, or not at all |
 
-the script checks each service first and tells you which ones are down. if the dashboard is unreachable it carries on and still produces the pdf.
+if the dashboard is unreachable a single run carries on and still produces the pdf. [here is an example](reports/aegoria_final_report.pdf).
 
 ## configuration
 
@@ -58,27 +64,44 @@ read from the environment or from `.env` in this folder (the environment takes p
 | `AEGORIA_AI_URL` | `http://localhost:5001` |
 | `AEGORIA_DASHBOARD_URL` | `http://localhost:3001` |
 | `AEGORIA_INGEST_TOKEN` | not set |
+| `AEGORIA_RUST_BIN` | the newest build in `../aegoria-rust/target` |
+| `AEGORIA_AI_STATE` | `drift_detector/`, where the service keeps what it learned |
 
 ## the api
 
-`GET /health` returns the service name and model version.
+| endpoint | what it does |
+| :-- | :-- |
+| `GET /health` | version, and whether the model is `ready` or still `learning` |
+| `POST /analyze` | takes a rust report, returns the analysis |
+| `GET /model/status` | what the model has seen, whether it is frozen, recent audits |
+| `POST /model/audit` | check the model for tampering now |
 
-`POST /analyze` takes a rust report and returns something like:
+`POST /analyze` returns, shortened:
 
 ```json
 {
-  "ai_threat_score": 0.78,
-  "ai_threat_classification": "brute_force_attack",
-  "confidence_score": 0.74,
-  "primary_mitre_technique": "T1110",
-  "explanation": "analyzed 255 telemetry events. 15 alert(s) generated...",
-  "top_attack_vectors": ["brute_force_attack", "privilege_escalation"],
-  "alerts": [],
-  "model_version": "1.0.0"
+  "ai_threat_score": 0.95,
+  "ai_threat_classification": "privilege_escalation",
+  "confidence_score": 0.95,
+  "explanation": "262 events checked. 5 incidents found, the most serious is: host takeover on web-prod-01 ...",
+  "alerts": [
+    {
+      "alert_id": "0b0f...",
+      "source": "ENGINE",
+      "severity": "CRITICAL",
+      "title": "backup gained elevated privileges on web-prod-01",
+      "final_score": 0.95,
+      "model_agrees": true,
+      "reasons": [{ "feature": "suspicious words", "direction": "higher", "deviation": 10.0 }],
+      "finding_id": "...",
+      "event_ids": ["..."]
+    }
+  ],
+  "incidents": [{ "incident_id": "...", "ai_score": 0.95, "model_agrees": true, "unusual_events": 3 }]
 }
 ```
 
-reports with more than 20,000 timeline events are rejected with a 413.
+`source` is `ENGINE` for findings of the rust engine, `RULE` for rules in this repo and `MODEL` for events only the model objected to. sending the same report again gives the same alerts with the same ids, and teaches the model nothing new. reports with more than 20,000 timeline events are rejected with a 413. the service has no login, so keep it on localhost.
 
 ## using the engine on its own
 
@@ -91,7 +114,18 @@ python drift_detector/unified_engine.py --status
 
 ## model state
 
-the service saves what it has learned in `drift_detector/primary_health/`, `drift_detector/scored_output/` and `drift_detector/alerts.jsonl`. these are created on first run and are not committed. because alerts are deduplicated across runs, running the same report twice gives no new alerts the second time. to start fresh, stop the service and delete those three.
+the service keeps what it has learned in `drift_detector/primary_health/`, or under `AEGORIA_AI_STATE`. it is created on the first run and not committed. to start fresh, stop the service and delete that folder. a frozen model keeps scoring but stops learning. it unfreezes when an audit passes, so if it was frozen for good reason, deleting the state is the way out.
+
+the model files are python pickles, which can run code when opened. only use ones this service wrote itself.
+
+## tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+they check, among other things, that normal traffic stays quiet, known attacks stand out, scoring never changes the model by accident, and a poisoned model is caught. `tests/make_fixture.py` refreshes the sample report after a change in the engine.
 
 ## files worth knowing
 
@@ -100,6 +134,7 @@ the service saves what it has learned in `drift_detector/primary_health/`, `drif
 | `run_aegoria_demo.py` | entry point for the full pipeline |
 | `drift_detector/pipeline_orchestrator.py` | the pipeline steps |
 | `drift_detector/api_server.py` | the fastapi service |
+| `drift_detector/analysis.py` | combines the engine's findings with the models' view |
 | `drift_detector/rust_adapter.py` | converts rust events into model input |
 | `drift_detector/unified_engine.py` | ties the primary and secondary models together |
 | `drift_detector/primary/` | scorer, rule engine, alert handling |
@@ -110,4 +145,4 @@ the service saves what it has learned in `drift_detector/primary_health/`, `drif
 
 ## limitations
 
-the models start untrained and learn from what they see, so the first runs are noisy. the rules and features were tuned on our sample data, not on real production logs.
+the model needs 50 events before it judges anything, and a few hundred before its idea of normal is worth much. if the system is already compromised when it starts, part of the attack may look normal to it, which is why findings of the rules never depend on the model. the rules and features were tuned on our sample data, not on real production logs.

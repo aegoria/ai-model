@@ -69,10 +69,11 @@ import argparse
 import json
 import os
 import sys
+import time
+from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -135,6 +136,10 @@ class UnifiedEngine:
             audit_log_path    = str(Path(health_dir) / "poison_audit_log.jsonl"),
             ref_snapshot_path = str(Path(health_dir) / "reference_snapshot.pkl"),
         )
+
+        # failed logins per source, for the burst rule
+        self._failures: dict[str, deque] = {}
+        self._quiet_until = 0.0
 
         # try to load a previously saved scorer state
         self._try_load_scorer(health_dir)
@@ -249,9 +254,34 @@ class UnifiedEngine:
 
     def process_event(self, event: dict) -> Alert | None:
         """score one event and return an alert if warranted."""
-        ml_r   = self.scorer.score_event(event)
-        rule_r = self.rules.evaluate(event)
-        return self.alerts.process_primary_result(event, ml_r, rule_r)
+        rules = self.evaluate_rules(event)
+        return self._raise(event, self.scorer.score_event(event, learn=self.harmless(rules)), rules)
+
+    def evaluate_rules(self, event: dict) -> dict:
+        """the rule engine, with the number of recent failures from the same source filled in."""
+        return self.rules.evaluate({**event, "_recent_failures": self._count_failures(event)})
+
+    def harmless(self, rules: dict) -> bool:
+        """only events no rule objects to are learned, or attacks would slowly become normal."""
+        return rules["rule_score"] < self.alerts.rule_threshold
+
+    def _raise(self, event: dict, ml_result: dict, rules: dict) -> Alert | None:
+        if time.monotonic() < self._quiet_until:
+            return None
+        return self.alerts.process_primary_result(event, ml_result, rules)
+
+    def _count_failures(self, event: dict) -> int:
+        if str(event.get("event_id")) not in ("4625", "4771"):
+            return 0
+        source = str(event.get("IpAddress") or event.get("SubjectUserName") or event.get("user") or "")
+        at = RealtimeScorer._parse_ts(event.get("timestamp"))
+        if not source or at is None:
+            return 1
+        if source not in self._failures and len(self._failures) >= 10_000:
+            self._failures.pop(next(iter(self._failures)))  # the oldest source
+        recent = self._failures.setdefault(source, deque(maxlen=50))
+        recent.append(at.timestamp())
+        return sum(1 for t in recent if 0 <= at.timestamp() - t <= 600)
 
     # ------------------------------------------------------------------
     # query
@@ -278,16 +308,9 @@ class UnifiedEngine:
     # ------------------------------------------------------------------
 
     def enable_maintenance_mode(self, duration_minutes: int = 60) -> None:
-        """suspend alert generation during planned maintenance."""
-        import threading, time as _time
-        self._maintenance = True
-        print(f"  [Engine] ⚠  Maintenance mode ON for {duration_minutes} min.")
-
-        def _off():
-            _time.sleep(duration_minutes * 60)
-            self._maintenance = False
-            print("  [Engine] ✓  Maintenance mode OFF - alerts resumed.")
-        threading.Thread(target=_off, daemon=True).start()
+        """no alerts for a while, for planned work. events are still scored and learned."""
+        self._quiet_until = time.monotonic() + duration_minutes * 60
+        print(f"  [Engine] maintenance mode on for {duration_minutes} min.")
 
     # ------------------------------------------------------------------
     # internal helpers
@@ -301,10 +324,11 @@ class UnifiedEngine:
         novelties, techniques  = [], []
         fired_alerts: list[Alert] = []
 
-        for event in df.to_dict("records"):
-            ml_r   = self.scorer.score_event(event)
-            rule_r = self.rules.evaluate(event)
-            alert  = self.alerts.process_primary_result(event, ml_r, rule_r)
+        events = df.to_dict("records")
+        rules = [self.evaluate_rules(event) for event in events]
+        scores = self.scorer.score_many(events, [self.harmless(r) for r in rules])
+        for event, ml_r, rule_r in zip(events, scores, rules):
+            alert = self._raise(event, ml_r, rule_r)
 
             ml_scores.append(ml_r.get("anomaly_score", 0.0))
             rule_scores.append(rule_r.get("rule_score", 0.0))
@@ -352,8 +376,8 @@ class UnifiedEngine:
                 self.scorer = RealtimeScorer.load(str(path))
                 self.health.scorer = self.scorer
                 print(f"[Engine] Loaded saved primary model from {path}")
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[Engine] Saved model not usable, starting fresh: {exc}")
 
     @staticmethod
     def _load(source) -> pd.DataFrame:
@@ -365,7 +389,7 @@ class UnifiedEngine:
     @staticmethod
     def _daily_summary(df: pd.DataFrame, alerts: list, health: dict) -> None:
         n       = len(df)
-        flagged = int(df.get("primary_is_anomaly", pd.Series(False)).sum())
+        flagged = int(df.get("primary_is_anomaly", pd.Series(False, index=df.index)).sum())
         sev_icon = {"HEALTHY": "✓", "WARNING": "▲",
                     "CRITICAL": "◆", "COMPROMISED": "🔴"}.get(
                     health.get("status", ""), "?")
@@ -378,9 +402,8 @@ class UnifiedEngine:
         print(f"  Alerts generated  : {len(alerts)}")
         print(f"  Canary health     : {sev_icon} {health.get('status','?')}  "
               f"(mean={health.get('mean_canary_score', 0):.3f})")
-        from collections import Counter
         sev_cnt = Counter(
-            df.loc[df.get("primary_is_anomaly", pd.Series(False)),
+            df.loc[df.get("primary_is_anomaly", pd.Series(False, index=df.index)),
                    "primary_severity"]
         )
         for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW"]:

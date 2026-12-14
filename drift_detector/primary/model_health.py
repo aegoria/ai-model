@@ -31,21 +31,17 @@ these are 25 synthetic events representing clear attack patterns:
   - off-hours privilege escalation bursts
   - service binary path modifications
 
-if the primary model is healthy, canary events should always score >= 0.70.
-if canary scores drop below 0.50 on average, something is wrong.
+on a healthy model normal traffic stays near 0.1 and the canaries average about 0.65, so there is
+room to notice a decline long before an attack would look normal. the canaries are only ever
+scored, never learned: teaching the model its own test would make it blind to exactly these.
 """
 
 from __future__ import annotations
 
-import copy
 import json
 import os
-import pickle
-import time
-from collections import deque
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
@@ -155,9 +151,9 @@ CANARY_EVENTS: list[dict] = [
 ]
 
 # minimum acceptable mean canary score - below this = potential poisoning
-CANARY_HEALTHY_THRESHOLD   = 0.65
-CANARY_WARNING_THRESHOLD   = 0.50
-CANARY_CRITICAL_THRESHOLD  = 0.35
+CANARY_HEALTHY_THRESHOLD   = 0.50
+CANARY_WARNING_THRESHOLD   = 0.38
+CANARY_CRITICAL_THRESHOLD  = 0.25
 
 
 # ---------------------------------------------------------------------------
@@ -188,9 +184,12 @@ class ModelHealth:
         self.health_dir = Path(health_dir)
         self.health_dir.mkdir(parents=True, exist_ok=True)
 
-        self._frozen           = False   # when true, scorer stops online learning
-        self._freeze_reason    = ""
-        self._snapshots: list  = []      # list of (date_str, path) tuples
+        # found again after a restart, otherwise a rollback would have nothing to go back to
+        self._snapshots: list  = [       # list of (timestamp, path) tuples, oldest first
+            (p.stem.split("_", 2)[2], str(p))
+            for p in sorted(self.health_dir.glob("snapshot_*_*.pkl"),
+                            key=lambda p: p.stem.split("_", 2)[2])
+        ]
         self._canary_ledger_path = self.health_dir / "canary_ledger.json"
         self._score_ledger_path  = self.health_dir / "score_ledger.json"
         self._canary_ledger: list[dict]  = self._load_json(self._canary_ledger_path)
@@ -218,18 +217,25 @@ class ModelHealth:
         mean_canary   = float(np.mean(canary_scores))
         min_canary    = float(np.min(canary_scores))
 
+        # an untrained model cannot recognize anything yet, which is not a sign of tampering
+        status = self._assess_canary_health(mean_canary) if self.scorer.ready else "LEARNING"
+
         # 2. record
         entry = {
             "date":             today,
+            "status":           status,
             "mean_canary_score": round(mean_canary, 4),
             "min_canary_score":  round(min_canary, 4),
             "canary_scores":    [round(s, 4) for s in canary_scores],
             "events_in_buffer": len(self.scorer._buffer),
             "total_events":     self.scorer._event_count,
             "if_fitted":        self.scorer._if_fitted,
-            "frozen":           self._frozen,
+            "frozen":           self.is_frozen,
         }
-        self._canary_ledger.append(entry)
+        if self.scorer.ready:
+            # one entry per day: the weekly audit fits a trend over days
+            self._canary_ledger = [e for e in self._canary_ledger if e.get("date") != today]
+            self._canary_ledger.append(entry)
         self._save_json(self._canary_ledger_path, self._canary_ledger)
 
         # 3. weekly snapshot on sunday (weekday 6)
@@ -237,8 +243,7 @@ class ModelHealth:
             self.take_snapshot(label="weekly")
 
         # 4. health assessment
-        status = self._assess_canary_health(mean_canary)
-        entry["status"] = status
+        # assessed before saving, so the ledger keeps the status too
 
         print(f"  Canary mean: {mean_canary:.3f}  min: {min_canary:.3f}  [{status}]")
         print(f"  Buffer size: {len(self.scorer._buffer)}  "
@@ -310,15 +315,19 @@ class ModelHealth:
             print("[ModelHealth] ROLLBACK FAILED: no snapshots available.")
             return False
 
-        ts, path = self._snapshots[snapshot_index]
+        # asking for the one before last is fine when there is only one
+        ts, path = self._snapshots[max(snapshot_index, -len(self._snapshots))]
         if not os.path.exists(path):
             print(f"[ModelHealth] ROLLBACK FAILED: snapshot not found at {path}")
             return False
 
         try:
             restored = RealtimeScorer.load(path)
-            # copy state back onto the live scorer
+            # copy state back onto the live scorer. a freeze outlives the rollback: whoever fed the
+            # model bad events may still be at it
+            frozen, reason = self.scorer._frozen, self.scorer._freeze_reason
             self.scorer.__dict__.update(restored.__dict__)
+            self.scorer._frozen, self.scorer._freeze_reason = frozen, reason
             print(f"[ModelHealth] ✓ ROLLBACK to {path} - scorer restored to {ts}")
             return True
         except Exception as e:
@@ -335,23 +344,22 @@ class ModelHealth:
         scoring continues normally, but the if buffer stops updating
         and the sgd-ocsvm stops partial_fit calls.
         """
-        self._frozen        = True
-        self._freeze_reason = reason
-        self.scorer._frozen = True   # signal the scorer to stop learning
+        # kept on the scorer, which is saved to disk, so a restart does not lift the freeze
+        self.scorer._frozen = True
+        self.scorer._freeze_reason = reason
         print(f"\n  [ModelHealth] 🔒 PRIMARY MODEL FROZEN")
         print(f"  Reason: {reason}")
         print(f"  Scoring continues - learning suspended.")
 
     def unfreeze(self) -> None:
         """resume online learning after investigation/rollback."""
-        self._frozen        = False
-        self._freeze_reason = ""
         self.scorer._frozen = False
+        self.scorer._freeze_reason = ""
         print(f"  [ModelHealth] 🔓 PRIMARY MODEL UNFROZEN - learning resumed.")
 
     @property
     def is_frozen(self) -> bool:
-        return self._frozen
+        return self.scorer._frozen
 
     # ------------------------------------------------------------------
     # state exposure for secondary model
@@ -382,13 +390,14 @@ class ModelHealth:
     def status_report(self) -> dict:
         canary = self._canary_ledger[-1] if self._canary_ledger else {}
         return {
-            "frozen":           self._frozen,
-            "freeze_reason":    self._freeze_reason,
+            "frozen":           self.is_frozen,
+            "freeze_reason":    self.scorer._freeze_reason,
             "snapshots":        len(self._snapshots),
             "latest_snapshot":  self._snapshots[-1][0] if self._snapshots else None,
             "canary_days":      len(self._canary_ledger),
             "latest_canary":    canary.get("mean_canary_score"),
-            "latest_status":    canary.get("status"),
+            "latest_status":    canary.get("status") if self.scorer.ready else "LEARNING",
+            "ready":            self.scorer.ready,
             "buffer_size":      len(self.scorer._buffer),
             "events_processed": self.scorer._event_count,
         }
@@ -398,21 +407,8 @@ class ModelHealth:
     # ------------------------------------------------------------------
 
     def _score_canaries(self) -> list[float]:
-        """score all canary events without updating the model state."""
-        import copy as _copy
-
-        # temporarily disable freeze so canaries always get scored
-        was_frozen = self.scorer.__dict__.get("_frozen", False)
-        self.scorer._frozen = False
-
-        scores = []
-        for event in CANARY_EVENTS:
-            result = self.scorer.score_event(event)
-            scores.append(result["anomaly_score"])
-
-        # restore freeze state
-        self.scorer._frozen = was_frozen
-        return scores
+        """score all canary events without changing the model."""
+        return [self.scorer.score_event(event, learn=False)["anomaly_score"] for event in CANARY_EVENTS]
 
     def _assess_canary_health(self, mean_score: float) -> str:
         if mean_score >= CANARY_HEALTHY_THRESHOLD:

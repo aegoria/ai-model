@@ -125,7 +125,7 @@ class Alert:
         parts = [
             self.entity_name,
             ",".join(sorted(self.techniques)) or self.source,
-            ",".join(sorted(self.fired_rules[0]["name"] if self.fired_rules else [])),
+            self.fired_rules[0]["name"] if self.fired_rules else "",
         ]
         return hashlib.md5("|".join(parts).encode()).hexdigest()
 
@@ -284,7 +284,7 @@ class AlertGenerator:
 
         alert = Alert(
             source        = source,
-            severity      = ml_result.get("severity", "MEDIUM"),
+            severity      = self._severity(ml_result if ml_fires else {}, rule_result if rule_fires else {}),
             entity_name   = entity_name,
             entity_type   = entity_type,
             timestamp     = str(event.get("timestamp", "")),
@@ -310,6 +310,13 @@ class AlertGenerator:
         self._store(alert)
         self._counts["total"] += 1
         return alert
+
+    @staticmethod
+    def _severity(ml_result: dict, rule_result: dict) -> str:
+        """the louder of the two. a rule that knows mimikatz outranks a model that is unsure."""
+        order = ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+        votes = [ml_result.get("severity"), rule_result.get("highest_severity")]
+        return max((v for v in votes if v in order), key=order.index, default="MEDIUM")
 
     # ------------------------------------------------------------------
     # secondary model alert creation
@@ -397,7 +404,7 @@ class AlertGenerator:
     # ------------------------------------------------------------------
 
     def _store(self, alert: Alert) -> None:
-        self._dedup_cache[alert.dedup_key] = datetime.now(timezone.utc)
+        self._dedup_cache[alert.dedup_key] = self._when(alert)
         self.alert_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.alert_path, "a") as f:
             f.write(json.dumps(alert.to_dict()) + "\n")
@@ -406,7 +413,16 @@ class AlertGenerator:
         last = self._dedup_cache.get(alert.dedup_key)
         if last is None:
             return False
-        return (datetime.now(timezone.utc) - last) < self.dedup_window
+        return abs(self._when(alert) - last) < self.dedup_window
+
+    @staticmethod
+    def _when(alert: Alert) -> datetime:
+        """the time of the event, not of the run: a replayed log has hours between its events."""
+        try:
+            at = datetime.fromisoformat(alert.timestamp.replace("Z", "+00:00"))
+        except ValueError:
+            return datetime.now(timezone.utc)
+        return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
 
     # ------------------------------------------------------------------
     # query

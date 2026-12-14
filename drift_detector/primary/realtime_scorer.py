@@ -1,506 +1,380 @@
 """
 primary/realtime_scorer.py
 --------------------------
-real-time, per-event anomaly scorer - the core of the primary ai model.
+scores one event at a time for how unusual it is, compared with what this system normally does.
 
-design goals (from the project spec)
---------------------------------------
-  • scores each event individually as it arrives (not in batches)
-  • continuously adapts: model updates after every n events without full retraining
-  • returns a score in [0, 1] within milliseconds per event
-  • works immediately at startup with zero prior data (cold-start safe)
+three layers look at the same 29 features:
 
-online learning approach
-------------------------
-we use a two-layer architecture:
+  isolation forest    retrained on a rolling buffer. finds odd combinations of ordinary values
+  one class svm       updated with every event. follows slow changes between retrains
+  deviation           how far the most unusual features are from their typical value. catches
+                      values never seen before, which the other two cannot: a feature that was
+                      always zero gives a forest nothing to split on
 
-  layer 1 - sliding-window isolation forest (swif)
-      a standard isolation forest retrained on a rolling buffer of the last
-      `BUFFER_SIZE` events. retraining happens every `UPDATE_INTERVAL` events.
-      this gives stable, accurate scoring with predictable latency.
+the raw outputs mean nothing on their own, so each layer is calibrated against the buffer: 0.5
+means "as far out as a rare event", and normal traffic stays close to 0. nothing is judged until
+`WARMUP_EVENTS` events have been seen.
 
-  layer 2 - sgd one-class svm (online fine-tuner)
-      a stochastic gradient descent one-class svm that processes every single
-      event with a partial_fit call. it adapts instantly to new patterns.
-      uses nyström kernel approximation to handle non-linearity.
-
-  final score = weighted combination of layer 1 + layer 2.
-
-why two layers?
-  - the if gives stable, high-quality scores once warm.
-  - the sgd-ocsvm gives immediate adaptation when behavior shifts.
-  - together they avoid both the cold-start brittleness of pure online
-    methods and the staleness of pure batch methods.
-
-cold-start behaviour
---------------------
-  events 1-49    : only layer 2 (sgd-ocsvm) scores; if not yet fitted
-  events 50+     : both layers active; weights shift toward if as buffer grows
-  events 500+    : fully warm; if dominates (0.7) and sgd-ocsvm fine-tunes (0.3)
-
-feature vector (29 dimensions)
---------------------------------
-  extracted directly from a single event dict - no external feature pipeline
-  needed, so this works on raw events in a streaming context:
-
-  • event category flags     (6)  - is_logon, is_process, is_network, etc.
-  • process features         (5)  - cmdline_len, entropy, suspicious_tokens, etc.
-  • temporal features        (5)  - hour, dow, is_off_hours, is_weekend, etc.
-  • auth features            (4)  - is_failed_logon, is_privileged, is_new_src, etc.
-  • rate features            (9)  - rolling counts over 1min/5min/1h windows,
-                                     computed from in-memory event ring buffer
+learning is separate from scoring. `score_event(event, learn=False)` leaves the model exactly as it
+was, which the health checks depend on: they score known attacks, and those must never be learned.
 """
 
 from __future__ import annotations
 
+import collections
+import os
+import pickle
 import re
 import time
-import pickle
-import hashlib
-import collections
 from datetime import datetime, timezone
-from typing import Any
 
 import numpy as np
-from sklearn.ensemble        import IsolationForest
-from sklearn.linear_model    import SGDOneClassSVM
+import pandas as pd
+from sklearn.ensemble import IsolationForest
 from sklearn.kernel_approximation import Nystroem
-from sklearn.preprocessing   import StandardScaler
+from sklearn.linear_model import SGDOneClassSVM
+from sklearn.preprocessing import StandardScaler
 
+# bump when features or attributes change, so old saved models are rebuilt instead of misread
+STATE_VERSION = 2
 
-# ---------------------------------------------------------------------------
-# constants
-# ---------------------------------------------------------------------------
+BUFFER_SIZE = 2_000     # events kept for training
+UPDATE_INTERVAL = 200   # retrain after this many new events
+WARMUP_EVENTS = 50      # no judgement before this many
+BLOCK_SIZE = 100        # events judged together, see score_many
+LAYER_WEIGHTS = {"forest": 0.20, "svm": 0.20, "deviation": 0.60}
 
-BUFFER_SIZE      = 2_000    # rolling event buffer for if retraining
-UPDATE_INTERVAL  = 200      # retrain if every n events
-MIN_EVENTS_FOR_IF = 50      # cold-start threshold
-FEATURE_DIM      = 29
+# name, smallest spread that counts as normal variation. the floor keeps a feature that barely ever
+# moves from turning every small change into a huge deviation. clock features get a high one: an
+# event an hour later than usual is not an attack
+FEATURES: list[tuple[str, float]] = [
+    ("login event", 0.5), ("process event", 0.5), ("network event", 0.5),
+    ("privileged event", 0.4), ("failed login", 0.3), ("system account", 0.5),
+    ("command length", 0.1), ("command randomness", 0.2), ("suspicious words", 0.02),
+    ("encoded command", 0.1), ("path depth", 0.2), ("started by an office app", 0.1),
+    ("time of day", 0.4), ("time of day", 0.4), ("outside office hours", 0.5), ("weekend", 0.5),
+    ("day of week", 0.5),
+    ("new user", 0.35), ("new host", 0.35), ("new program", 0.35), ("new user on this host", 0.35),
+    ("user events per minute", 0.1), ("user events per 5 minutes", 0.1), ("user events per hour", 0.15),
+    ("all events per minute", 0.15), ("all events per 5 minutes", 0.15),
+    ("pause since the user's last event", 0.5), ("failed logins per 5 minutes", 0.1),
+    ("privileged events per hour", 0.1),
+]
+FEATURE_DIM = len(FEATURES)
+_FLOORS = np.array([floor for _, floor in FEATURES])
+# someone new on a new host sets all of these at once. that is one surprise, not four
+_NOVELTY = [i for i, (name, _) in enumerate(FEATURES) if name.startswith("new ")]
 
-LAYER1_WEIGHT_WARM  = 0.70   # if weight when warm
-LAYER2_WEIGHT_WARM  = 0.30   # sgd-ocsvm weight when warm
-LAYER2_WEIGHT_COLD  = 1.00   # pure online when cold
-
-# suspicious command-line pattern
-_SUSP_RE  = re.compile(
-    r"powershell|-enc|-nop|bypass|invoke-|iex\b|downloadstring|"
-    r"webclient|certutil|bitsadmin|wmic|mshta|rundll32|regsvr32|"
-    r"schtasks|sc\.exe|net\s+user|net\s+group|mimikatz|procdump|lsass",
+_SUSPICIOUS = re.compile(
+    r"powershell|-enc\b|-nop\b|bypass|invoke-|\biex\b|downloadstring|webclient|certutil|bitsadmin|"
+    r"wmic|mshta|rundll32|regsvr32|schtasks|sc\.exe|binpath|net\s+(?:user|group|localgroup)|mimikatz|"
+    r"sekurlsa|procdump|lsass|"
+    r"/dev/tcp/|/etc/shadow|base64\s+-d|\|\s*(?:ba)?sh\b|\bnc\b|ncat|nmap|masscan|hydra|hashcat|"
+    r"authorized_keys|useradd|adduser|usermod|chmod\s+\+s|history\s+-c|rm\s.*?/var/log|crontab",
     re.IGNORECASE,
 )
-_ENC_RE   = re.compile(r"-enc\b|/enc\b|base64", re.IGNORECASE)
-_PRIV_IDS = {4672, 4673, 4648}
-_FAIL_IDS = {4625, 4771}
-_NET_IDS  = {5156, 5158, 3}   # windows filtering platform + sysmon net
-_PROC_IDS = {4688, 4689, 1}   # process create/end + sysmon
-_LOGON_IDS = {4624, 4625, 4648}
+_ENCODED = re.compile(r"-enc\b|/enc\b|-encodedcommand|base64", re.IGNORECASE)
+_PRIVILEGED = {4672, 4673, 4648}
+_FAILED = {4625, 4771}
+_NETWORK = {5156, 5158, 3}
+_PROCESS = {4688, 4689, 1}
+_LOGON = {4624, 4625, 4648}
+_OFFICE = {"winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "onenote.exe"}
 
 
-def _make_rate_deque():
-    """top-level factory for defaultdict - required for pickle compatibility."""
-    return collections.deque(maxlen=500)
+class _Calibration:
+    """turns raw layer output into 0..1 using the typical value and spread over normal traffic."""
 
+    def __init__(self, raw: np.ndarray):
+        self.centre = float(np.median(raw))
+        # distance to the 95th percentile. a plain standard deviation would be stretched by outliers
+        self.spread = max(float(np.percentile(raw, 95)) - self.centre, 1e-3)
 
-# ---------------------------------------------------------------------------
-# `RealtimeScorer`
-# ---------------------------------------------------------------------------
+    def __call__(self, raw: np.ndarray) -> np.ndarray:
+        distance = np.clip((raw - self.centre) / self.spread, -50, 50)
+        # 1 is the 95th percentile and stays low, 2.5 is far outside and lands on 0.5
+        return 1.0 / (1.0 + np.exp(-2.0 * (distance - 2.5)))
+
 
 class RealtimeScorer:
     """
-    online, per-event anomaly scorer for the primary detection model.
-
     parameters
     ----------
-    contamination   : expected fraction of anomalous events (for if)
-    update_interval : retrain if every n events
-    buffer_size     : max events in rolling training buffer
-    nu              : sgd-ocsvm margin parameter (0-1; higher = more sensitive)
-    random_state    : reproducibility seed
+    contamination   : expected share of anomalies in normal traffic
+    update_interval : retrain after this many learned events
+    buffer_size     : events kept for training
+    nu              : one class svm margin, higher is more sensitive
+    random_state    : seed, the same events always give the same scores
     """
 
     def __init__(
         self,
-        contamination:   float = 0.02,
-        update_interval: int   = UPDATE_INTERVAL,
-        buffer_size:     int   = BUFFER_SIZE,
-        nu:              float = 0.05,
-        random_state:    int   = 42,
+        contamination: float = 0.02,
+        update_interval: int = UPDATE_INTERVAL,
+        buffer_size: int = BUFFER_SIZE,
+        nu: float = 0.05,
+        random_state: int = 42,
     ):
-        self.contamination   = contamination
+        self.version = STATE_VERSION
+        self.contamination = contamination
         self.update_interval = update_interval
-        self.buffer_size     = buffer_size
-        self._event_count    = 0
-        self._since_retrain  = 0
+        self.nu = nu
+        self.random_state = random_state
 
-        # freeze flag - set true by `ModelHealth` when poisoning is suspected.
-        # scoring continues but no learning (buffer / sgd updates) occurs.
-        self._frozen: bool = False
+        # set by `ModelHealth` when poisoning is suspected: events are scored but not learned
+        self._frozen = False
+        self._freeze_reason = ""
 
-        # rolling buffer for if training
         self._buffer: collections.deque = collections.deque(maxlen=buffer_size)
+        self._event_count = 0
+        self._since_retrain = 0
 
-        # layer 1 - isolation forest (retrained periodically)
-        self._if_model:   IsolationForest | None = None
-        self._if_scaler:  StandardScaler         = StandardScaler()
-        self._if_fitted:  bool                   = False
+        self._scaler: StandardScaler | None = None
+        self._forest: IsolationForest | None = None
+        self._kernel: Nystroem | None = None
+        self._svm: SGDOneClassSVM | None = None
+        self._typical = np.zeros(FEATURE_DIM)
+        self._spread = _FLOORS.copy()
+        self._calibration: dict[str, _Calibration] = {}
 
-        # layer 2 - sgd one-class svm (updated every event)
-        self._nystroem  = Nystroem(
-            kernel="rbf", gamma=0.1, n_components=50, random_state=random_state
-        )
-        self._sgd_svm   = SGDOneClassSVM(nu=nu, random_state=random_state)
-        self._sgd_scaler = StandardScaler()
-        self._sgd_fitted  = False
-        self._sgd_warm    = False   # true after first partial_fit
+        # rolling activity, as timestamps in seconds
+        self._rate_user: dict[str, collections.deque] = {}
+        self._rate_failed: dict[str, collections.deque] = {}
+        self._rate_global: collections.deque = collections.deque(maxlen=1_000)
 
-        # rate counters: rolling windows by user/host
-        # key → deque of timestamps (float seconds)
-        self._rate_user:  dict[str, collections.deque] = collections.defaultdict(
-            _make_rate_deque
-        )
-        self._rate_global: collections.deque = collections.deque(maxlen=10_000)
+        self._seen_users: set = set()
+        self._seen_hosts: set = set()
+        self._seen_procs: set = set()
+        self._seen_edges: set = set()   # (user, host)
 
-        # seen-entity tracking for novelty detection
-        self._seen_users:    set = set()
-        self._seen_hosts:    set = set()
-        self._seen_procs:    set = set()
-        self._seen_edges:    set = set()   # (user, host) tuples
-
-        # performance stats
         self._score_times: collections.deque = collections.deque(maxlen=200)
 
+    @property
+    def _if_fitted(self) -> bool:
+        return self._forest is not None
+
+    @property
+    def ready(self) -> bool:
+        return self._forest is not None
+
     # ------------------------------------------------------------------
-    # primary interface
+    # scoring
     # ------------------------------------------------------------------
 
-    def score_event(self, event: dict) -> dict:
+    def score_event(self, event: dict, learn: bool = True) -> dict:
         """
-        score a single raw event dict (as received from parse_logs.py or
-        the rust agent) and return a rich result dict.
+        score one event. with learn=False, or while frozen, the model itself does not change.
+        a frozen model still keeps track of activity, so rates stay correct.
 
-        parameters
-        ----------
-        event : dict with fields like event_id, timestamp, `SubjectUserName`, etc.
-
-        returns
-        -------
-        dict with keys:
-            anomaly_score   float [0-1]
-            severity        str   low / medium / high / critical
-            is_anomaly      bool
-            layer1_score    float (if score, or none if cold)
-            layer2_score    float (sgd-ocsvm score)
-            feature_vector  list[float]
-            novelty_flags   list[str]   (human-readable novelty signals)
-            processing_ms   float
+        returns anomaly_score (0 to 1), severity, is_anomaly, the three layer scores, reasons
+        (what made the event unusual, strongest first) and novelty_flags.
         """
-        t0  = time.perf_counter()
-        now = self._parse_ts(event.get("timestamp", ""))
+        return self.score_many([event], [learn])[0]
 
-        # 1. extract features
-        fv, novelty_flags = self._extract_features(event, now)
+    def score_many(self, events: list[dict], learn: list[bool] | None = None) -> list[dict]:
+        """
+        score events in order. same as calling `score_event` for each, only much faster, because
+        the models judge a block of events in one call and learn from it afterwards.
+        """
+        learn = learn if learn is not None else [True] * len(events)
+        results = []
+        for start in range(0, len(events), BLOCK_SIZE):
+            block = slice(start, start + BLOCK_SIZE)
+            results.extend(self._score_block(events[block], learn[block]))
+        return results
 
-        # 2. update rate counters + seen sets
-        self._update_state(event, fv, now)
+    def _score_block(self, events: list[dict], learn: list[bool]) -> list[dict]:
+        started = time.perf_counter()
+        rows, flags = [], []
+        for event, remember in zip(events, learn):
+            # one at a time: the rates of an event depend on the ones before it
+            now = self._parse_ts(event.get("timestamp")) or datetime.now(timezone.utc)
+            features, novelty = self._extract_features(event, now)
+            rows.append(features)
+            flags.append(novelty)
+            if remember:
+                self._update_activity(event, now)
+                self._event_count += 1
+        matrix = np.array(rows)
 
-        # 3. buffer event + retrain - skipped when frozen by secondary model
-        self._event_count += 1
-        if not self._frozen:
-            self._buffer.append(fv)
-            self._since_retrain += 1
-            # 4. periodically retrain if
-            if self._since_retrain >= self.update_interval and \
-                    len(self._buffer) >= MIN_EVENTS_FOR_IF:
-                self._retrain_if()
-                self._since_retrain = 0
+        layers = self._score_layers(matrix) if self.ready else None
+        total = sum(LAYER_WEIGHTS[name] * values for name, values in layers.items()) if layers else np.zeros(len(rows))
+        results = []
+        for i, features in enumerate(rows):
+            score = float(np.clip(total[i], 0.0, 1.0))
+            severity, is_anomaly = self._classify(score)
+            results.append({
+                "anomaly_score": round(score, 4),
+                "severity": severity,
+                "is_anomaly": is_anomaly,
+                "warming_up": layers is None,
+                "layer_scores": {k: round(float(v[i]), 4) for k, v in layers.items()} if layers else {},
+                "reasons": self.explain(features) if layers else [],
+                "novelty_flags": flags[i],
+            })
 
-        # 5. layer 1 score
-        l1_score = self._score_layer1(fv)
-
-        # 6. layer 2 score (online update + score)
-        l2_score = self._score_layer2(fv)
-
-        # 7. fuse layers
-        final_score = self._fuse(l1_score, l2_score)
-
-        # 8. apply novelty boost (hard-coded patterns always escalate)
-        final_score = self._apply_novelty_boost(final_score, novelty_flags)
-        final_score = float(np.clip(final_score, 0.0, 1.0))
-
-        severity, is_anomaly = self._classify(final_score)
-
-        elapsed_ms = (time.perf_counter() - t0) * 1000
-        self._score_times.append(elapsed_ms)
-
-        return {
-            "anomaly_score":  round(final_score, 4),
-            "severity":       severity,
-            "is_anomaly":     is_anomaly,
-            "layer1_score":   round(float(l1_score), 4) if l1_score is not None else None,
-            "layer2_score":   round(float(l2_score), 4),
-            "feature_vector": [round(x, 4) for x in fv.tolist()],
-            "novelty_flags":  novelty_flags,
-            "processing_ms":  round(elapsed_ms, 3),
-            "event_count":    self._event_count,
-        }
+        if not self._frozen and any(learn):
+            self._learn(matrix[np.array(learn, dtype=bool)])
+        self._score_times.append((time.perf_counter() - started) * 1000 / len(rows))
+        return results
 
     def score_batch(self, events: list[dict]) -> list[dict]:
-        """score a list of events sequentially, maintaining state between them."""
-        return [self.score_event(e) for e in events]
+        return self.score_many(events)
+
+    def _deviations(self, features: np.ndarray) -> np.ndarray:
+        # capped, so one extreme feature cannot outweigh everything else
+        return np.minimum(np.abs(features - self._typical) / self._spread, 10.0)
+
+    @staticmethod
+    def _top_deviation(deviations: np.ndarray) -> np.ndarray:
+        # mean of the three largest: a single odd feature is common, several at once are not
+        deviations = deviations.copy()
+        newest = deviations[:, _NOVELTY].max(axis=1)
+        deviations[:, _NOVELTY] = 0.0
+        deviations[:, _NOVELTY[0]] = newest
+        return np.sort(deviations, axis=1)[:, -3:].mean(axis=1)
+
+    def _score_layers(self, matrix: np.ndarray) -> dict[str, np.ndarray]:
+        scaled = self._scaler.transform(matrix)
+        raw = {
+            "forest": -self._forest.score_samples(scaled),
+            "svm": -self._svm.decision_function(self._kernel.transform(scaled)),
+            "deviation": self._top_deviation(self._deviations(matrix)),
+        }
+        return {name: self._calibration[name](values) for name, values in raw.items()}
+
+    def explain(self, features: np.ndarray, limit: int = 3) -> list[dict]:
+        """the features furthest from normal, in words."""
+        reasons: dict[str, dict] = {}
+        deviations = self._deviations(features)
+        for i in np.argsort(deviations)[::-1]:
+            if deviations[i] < 2.0 or len(reasons) == limit:
+                break
+            name = FEATURES[i][0]
+            reasons.setdefault(name, {
+                "feature": name,
+                "direction": "higher" if features[i] > self._typical[i] else "lower",
+                "deviation": round(float(deviations[i]), 1),
+            })
+        return list(reasons.values())
 
     # ------------------------------------------------------------------
-    # feature extraction
+    # learning
     # ------------------------------------------------------------------
 
-    def _extract_features(
-        self,
-        event: dict,
-        now:   datetime | None,
-    ) -> tuple[np.ndarray, list[str]]:
-        """
-        extract a 29-dimensional feature vector from a raw event dict.
-        returns (feature_vector, novelty_flags).
-        """
-        eid      = int(event.get("event_id", 0) or 0)
-        user     = str(event.get("SubjectUserName", event.get("user", "")) or "")
-        host     = str(event.get("computer", "") or "")
-        proc     = str(event.get("NewProcessName", "") or "")
-        parent   = str(event.get("ParentProcessName", "") or "")
-        cmdline  = str(event.get("CommandLine", "") or "")
-        ts       = now or datetime.now(timezone.utc)
+    def _learn(self, matrix: np.ndarray) -> None:
+        self._buffer.extend(matrix)
+        self._since_retrain += len(matrix)
+        if self.ready:
+            self._svm.partial_fit(self._kernel.transform(self._scaler.transform(matrix)))
+        due = not self.ready or self._since_retrain >= self.update_interval
+        if due and len(self._buffer) >= WARMUP_EVENTS:
+            self._retrain()
 
-        novelty: list[str] = []
+    def _retrain(self) -> None:
+        data = np.array(self._buffer)
+        scaler = StandardScaler().fit(data)
+        scaled = scaler.transform(data)
+        forest = IsolationForest(
+            n_estimators=100, contamination=self.contamination, random_state=self.random_state
+        ).fit(scaled)
+        kernel = Nystroem(
+            kernel="rbf", gamma=1.0 / FEATURE_DIM, n_components=min(50, len(data)), random_state=self.random_state
+        ).fit(scaled)
+        mapped = kernel.transform(scaled)
+        svm = SGDOneClassSVM(nu=self.nu, random_state=self.random_state).fit(mapped)
 
-        # ── event category flags (6) ───────────────────────────────────
-        f_is_logon   = float(eid in _LOGON_IDS)
-        f_is_process = float(eid in _PROC_IDS)
-        f_is_network = float(eid in _NET_IDS)
-        f_is_priv    = float(eid in _PRIV_IDS)
-        f_is_failed  = float(eid in _FAIL_IDS)
-        f_is_system  = float(user.lower() in ("system", "local service",
-                                               "network service", ""))
+        self._scaler, self._forest, self._kernel, self._svm = scaler, forest, kernel, svm
+        self._typical = np.median(data, axis=0)
+        self._spread = np.maximum(data.std(axis=0), _FLOORS)
+        deviations = self._deviations(data)
+        self._calibration = {
+            "forest": _Calibration(-forest.score_samples(scaled)),
+            "svm": _Calibration(-svm.decision_function(mapped)),
+            "deviation": _Calibration(self._top_deviation(deviations)),
+        }
+        self._since_retrain = 0
 
-        # ── process features (5) ───────────────────────────────────────
-        f_cmdlen   = min(len(cmdline) / 500.0, 1.0)
-        f_entropy  = self._entropy(cmdline)
-        f_susp_tok = min(len(_SUSP_RE.findall(cmdline)) / 5.0, 1.0)
-        f_encoded  = float(bool(_ENC_RE.search(cmdline)))
-        f_depth    = min(cmdline.count("\\") / 10.0, 1.0)
-
-        par_base   = parent.lower().split("\\")[-1]
-        _OFFICE    = {"winword.exe","excel.exe","powerpnt.exe","outlook.exe","onenote.exe"}
-        f_office_spawn = float(par_base in _OFFICE and eid in _PROC_IDS)
-        if f_office_spawn:
-            novelty.append("office→process spawn")
-
-        # ── temporal features (5) ──────────────────────────────────────
-        hour          = ts.hour
-        dow           = ts.weekday()
-        f_hour_sin    = (np.sin(2 * np.pi * hour / 24) + 1) / 2
-        f_hour_cos    = (np.cos(2 * np.pi * hour / 24) + 1) / 2
-        f_off_hours   = float(hour < 7 or hour >= 19)
-        f_weekend     = float(dow >= 5)
-        f_dow_norm    = dow / 6.0
-
-        # ── auth / access features (4) ────────────────────────────────
-        f_new_user  = float(user not in self._seen_users and user != "")
-        f_new_host  = float(host not in self._seen_hosts and host != "")
-        f_new_proc  = float(proc not in self._seen_procs and proc != "")
-        edge        = (user, host)
-        f_new_edge  = float(edge not in self._seen_edges and user != "" and host != "")
-
-        if f_new_user:  novelty.append(f"new user: {user}")
-        if f_new_host:  novelty.append(f"new host: {host}")
-        if f_new_edge:  novelty.append(f"new user→host edge: {user}→{host}")
-
-        # ── rate features (9) - sliding windows ───────────────────────
-        now_ts     = ts.timestamp()
-        user_ts    = self._rate_user.get(user, collections.deque())
-        global_ts  = self._rate_global
-
-        def _count_window(dq, window_secs):
-            cutoff = now_ts - window_secs
-            return sum(1 for t in dq if t >= cutoff)
-
-        f_user_1m   = min(_count_window(user_ts, 60)   / 20.0,  1.0)
-        f_user_5m   = min(_count_window(user_ts, 300)  / 60.0,  1.0)
-        f_user_1h   = min(_count_window(user_ts, 3600) / 200.0, 1.0)
-        f_global_1m = min(_count_window(global_ts, 60)   / 100.0, 1.0)
-        f_global_5m = min(_count_window(global_ts, 300)  / 300.0, 1.0)
-
-        # inter-event gap for this user
-        if user_ts:
-            last = max(user_ts)
-            gap  = min(now_ts - last, 3600) / 3600.0
-        else:
-            gap = 1.0
-        f_user_gap = gap
-
-        # failed login burst
-        fail_key = f"__fail_{user}"
-        fail_dq  = self._rate_user.get(fail_key, collections.deque())
-        f_fail_rate = min(_count_window(fail_dq, 300) / 10.0, 1.0)
-        if f_fail_rate >= 0.5:
-            novelty.append(f"failed-logon burst ({int(f_fail_rate*10)}/5min)")
-
-        f_event_id_norm = min(eid / 10000.0, 1.0)
-        f_priv_rate     = float(eid in _PRIV_IDS) * f_user_1h
-
-        fv = np.array([
-            # category (6)
-            f_is_logon, f_is_process, f_is_network,
-            f_is_priv,  f_is_failed,  f_is_system,
-            # process (6)
-            f_cmdlen, f_entropy, f_susp_tok,
-            f_encoded, f_depth, f_office_spawn,
-            # temporal (5)
-            f_hour_sin, f_hour_cos, f_off_hours, f_weekend, f_dow_norm,
-            # auth/novelty (4)
-            f_new_user, f_new_host, f_new_proc, f_new_edge,
-            # rates (8)
-            f_user_1m, f_user_5m, f_user_1h,
-            f_global_1m, f_global_5m,
-            f_user_gap, f_fail_rate, f_priv_rate,
-        ], dtype=float)
-
-        # suspicious token combination escalation
-        if f_susp_tok > 0.2 and f_encoded:
-            novelty.append("encoded+suspicious command line")
-        if f_susp_tok > 0.4:
-            novelty.append(f"high suspicious token density")
-
-        return fv, novelty
-
-    # ------------------------------------------------------------------
-    # state updates
-    # ------------------------------------------------------------------
-
-    def _update_state(self, event: dict, fv: np.ndarray, now: datetime | None) -> None:
-        ts  = (now or datetime.now(timezone.utc)).timestamp()
-        eid = int(event.get("event_id", 0) or 0)
-        user = str(event.get("SubjectUserName", event.get("user", "")) or "")
-        host = str(event.get("computer", "") or "")
-        proc = str(event.get("NewProcessName", "") or "")
-
+    def _update_activity(self, event: dict, now: datetime) -> None:
+        ts = now.timestamp()
+        user, host, proc = self._who(event)
         self._rate_global.append(ts)
         if user:
-            self._rate_user[user].append(ts)
+            if user not in self._rate_user and len(self._rate_user) >= 10_000:
+                self._rate_user.pop(next(iter(self._rate_user)))  # made up names must not fill the memory
+            self._rate_user.setdefault(user, collections.deque(maxlen=500)).append(ts)
             self._seen_users.add(user)
+            if _event_id(event) in _FAILED:
+                self._rate_failed.setdefault(user, collections.deque(maxlen=100)).append(ts)
         if host:
             self._seen_hosts.add(host)
         if proc:
             self._seen_procs.add(proc)
         if user and host:
             self._seen_edges.add((user, host))
-        if eid in _FAIL_IDS and user:
-            self._rate_user[f"__fail_{user}"].append(ts)
 
     # ------------------------------------------------------------------
-    # layer 1 - isolation forest
+    # features
     # ------------------------------------------------------------------
 
-    def _retrain_if(self) -> None:
-        X = np.array(list(self._buffer))
-        try:
-            scaler = StandardScaler()
-            Xs = scaler.fit_transform(X)
-            model = IsolationForest(
-                n_estimators=100,
-                contamination=self.contamination,
-                random_state=42,
-                n_jobs=-1,
-            )
-            model.fit(Xs)
-            self._if_model  = model
-            self._if_scaler = scaler
-            self._if_fitted  = True
-        except Exception:
-            pass  # keep old model on failure
+    @staticmethod
+    def _who(event: dict) -> tuple[str, str, str]:
+        user = str(event.get("SubjectUserName") or event.get("user") or "")
+        return user, str(event.get("computer") or ""), str(event.get("NewProcessName") or "")
 
-    def _score_layer1(self, fv: np.ndarray) -> float | None:
-        if not self._if_fitted:
-            return None
-        try:
-            Xs  = self._if_scaler.transform(fv.reshape(1, -1))
-            raw = -self._if_model.decision_function(Xs)[0]
-            # normalise using buffer stats
-            buf  = np.array(list(self._buffer))
-            Xb   = self._if_scaler.transform(buf)
-            raws = -self._if_model.decision_function(Xb)
-            lo, hi = raws.min(), raws.max()
-            if hi == lo:
-                return 0.0
-            return float(np.clip((raw - lo) / (hi - lo), 0.0, 1.0))
-        except Exception:
-            return None
+    def _extract_features(self, event: dict, now: datetime) -> tuple[np.ndarray, list[str]]:
+        event_id = _event_id(event)
+        user, host, proc = self._who(event)
+        command = str(event.get("CommandLine") or "")
+        parent = str(event.get("ParentProcessName") or "").lower().replace("/", "\\").split("\\")[-1]
 
-    # ------------------------------------------------------------------
-    # layer 2 - sgd one-class svm (online)
-    # ------------------------------------------------------------------
+        suspicious = min(len(_SUSPICIOUS.findall(command)) / 5.0, 1.0)
+        encoded = bool(_ENCODED.search(command))
+        office = parent in _OFFICE and event_id in _PROCESS
+        new_user = bool(user) and user not in self._seen_users
+        new_host = bool(host) and host not in self._seen_hosts
+        new_proc = bool(proc) and proc not in self._seen_procs
+        new_edge = bool(user and host) and (user, host) not in self._seen_edges
 
-    def _score_layer2(self, fv: np.ndarray) -> float:
-        try:
-            if not self._sgd_warm:
-                # cold: fit scaler and svm on first event
-                self._sgd_scaler.partial_fit(fv.reshape(1, -1))
-                Xs = self._sgd_scaler.transform(fv.reshape(1, -1))
-                Xk = self._nystroem.fit_transform(Xs)
-                self._sgd_svm.partial_fit(Xk)
-                self._sgd_warm = True
-                return 0.0
+        at = now.timestamp()
+        mine = self._rate_user.get(user, ())
+        earlier = [t for t in mine if t <= at]
+        pause = min(at - max(earlier), 3600) / 3600 if earlier else 1.0
+        per_hour = min(_within(mine, at, 3600) / 200, 1.0)
+        failures = _within(self._rate_failed.get(user, ()), at, 300) + (event_id in _FAILED)
+        failed_rate = min(failures / 10, 1.0)
+        angle = 2 * np.pi * now.hour / 24
 
-            if not self._frozen:
-                self._sgd_scaler.partial_fit(fv.reshape(1, -1))
-            Xs = self._sgd_scaler.transform(fv.reshape(1, -1))
-            Xk = self._nystroem.transform(Xs)
+        features = np.array([
+            event_id in _LOGON, event_id in _PROCESS, event_id in _NETWORK,
+            event_id in _PRIVILEGED, event_id in _FAILED,
+            user.lower() in ("system", "local service", "network service", ""),
+            min(len(command) / 500, 1.0), self._entropy(command), suspicious, encoded,
+            min((command.count("\\") + command.count("/")) / 10, 1.0), office,
+            (np.sin(angle) + 1) / 2, (np.cos(angle) + 1) / 2,
+            now.hour < 7 or now.hour >= 19, now.weekday() >= 5, now.weekday() / 6,
+            new_user, new_host, new_proc, new_edge,
+            min(_within(mine, at, 60) / 20, 1.0), min(_within(mine, at, 300) / 60, 1.0), per_hour,
+            min(_within(self._rate_global, at, 60) / 100, 1.0),
+            min(_within(self._rate_global, at, 300) / 300, 1.0),
+            pause, failed_rate, per_hour if event_id in _PRIVILEGED else 0.0,
+        ], dtype=float)
 
-            # score before update so we don't cheat
-            raw = float(self._sgd_svm.score_samples(Xk)[0])
+        flags = [
+            text for hit, text in [
+                (office, "office app started a program"),
+                (new_user, f"new user: {user}"),
+                (new_host, f"new host: {host}"),
+                (new_edge and not new_user and not new_host, f"first time {user} is seen on {host}"),
+                (failures >= 5, f"{failures} failed logins for {user} in 5 minutes"),
+                (encoded and suspicious > 0.2, "encoded and suspicious command"),
+                (suspicious > 0.4, "several suspicious words in one command"),
+            ] if hit
+        ]
+        return features, flags
 
-            # partial fit - online update (skipped when frozen)
-            if not self._frozen:
-                self._sgd_svm.partial_fit(Xk)
-
-            # normalise: score_samples range varies; use sigmoid squashing
-            score = float(1.0 / (1.0 + np.exp(raw)))   # high raw = normal = low anomaly
-            return float(np.clip(score, 0.0, 1.0))
-        except Exception:
-            return 0.0
-
-    # ------------------------------------------------------------------
-    # fusion + classification
-    # ------------------------------------------------------------------
-
-    def _fuse(self, l1: float | None, l2: float) -> float:
-        n = self._event_count
-        if l1 is None:
-            return l2
-
-        # weight shifts toward if as buffer fills
-        warmup = min(n / 500.0, 1.0)
-        w1 = LAYER2_WEIGHT_WARM + (LAYER1_WEIGHT_WARM - LAYER2_WEIGHT_WARM) * warmup
-        # w1 here is actually layer1 weight
-        w1 = LAYER2_WEIGHT_WARM + (LAYER1_WEIGHT_WARM - LAYER2_WEIGHT_WARM) * warmup
-        w2 = 1.0 - w1
-        return float(w1 * l1 + w2 * l2)
-
-    def _apply_novelty_boost(self, score: float, flags: list[str]) -> float:
-        """certain novelty signals add a deterministic floor to the score."""
-        if not flags:
-            return score
-        high_risk = {"encoded+suspicious command line", "office→process spawn",
-                     "high suspicious token density"}
-        boost = 0.0
-        for f in flags:
-            if f in high_risk:
-                boost = max(boost, 0.30)
-            elif f.startswith("failed-logon burst"):
-                boost = max(boost, 0.20)
-            elif f.startswith("new user→host"):
-                boost = max(boost, 0.10)
-        return max(score, boost)
-
-    def _classify(self, score: float) -> tuple[str, bool]:
+    @staticmethod
+    def _classify(score: float) -> tuple[str, bool]:
         if score >= 0.85:
             return "CRITICAL", True
         if score >= 0.65:
@@ -509,57 +383,66 @@ class RealtimeScorer:
             return "MEDIUM", False
         return "LOW", False
 
-    # ------------------------------------------------------------------
-    # utilities
-    # ------------------------------------------------------------------
-
     @staticmethod
-    def _entropy(s: str) -> float:
-        if not s:
+    def _entropy(text: str) -> float:
+        if not text:
             return 0.0
-        arr = np.frombuffer(s.encode("utf-8", errors="replace"), dtype=np.uint8)
-        _, counts = np.unique(arr, return_counts=True)
+        _, counts = np.unique(np.frombuffer(text.encode("utf-8", "replace"), dtype=np.uint8), return_counts=True)
         p = counts / counts.sum()
-        entropy = -np.dot(p, np.log2(p + 1e-12))
-        return float(min(entropy / 8.0, 1.0))   # normalise to [0,1]
+        return float(min(-np.dot(p, np.log2(p)) / 8.0, 1.0))
 
     @staticmethod
-    def _parse_ts(ts_str: str) -> datetime | None:
-        if not ts_str:
+    def _parse_ts(value) -> datetime | None:
+        if not value:
             return None
         try:
-            return pd.to_datetime(ts_str, utc=True).to_pydatetime()
-        except Exception:
+            parsed = pd.to_datetime(value, utc=True)
+            return None if pd.isna(parsed) else parsed.to_pydatetime()
+        except (ValueError, TypeError, OverflowError):
             return None
+
+    # ------------------------------------------------------------------
+    # state
+    # ------------------------------------------------------------------
 
     def performance_stats(self) -> dict:
         times = list(self._score_times)
         if not times:
             return {}
         return {
-            "events_scored":  self._event_count,
-            "mean_ms":        round(float(np.mean(times)), 3),
-            "p95_ms":         round(float(np.percentile(times, 95)), 3),
-            "p99_ms":         round(float(np.percentile(times, 99)), 3),
-            "buffer_size":    len(self._buffer),
-            "if_fitted":      self._if_fitted,
-            "seen_users":     len(self._seen_users),
-            "seen_hosts":     len(self._seen_hosts),
-            "seen_edges":     len(self._seen_edges),
+            "events_scored": self._event_count,
+            "mean_ms": round(float(np.mean(times)), 3),
+            "p95_ms": round(float(np.percentile(times, 95)), 3),
+            "buffer_size": len(self._buffer),
+            "if_fitted": self._if_fitted,
+            "seen_users": len(self._seen_users),
+            "seen_hosts": len(self._seen_hosts),
         }
 
     def save(self, path: str) -> None:
-        with open(path, "wb") as f:
+        # written aside and swapped in, so a crash never leaves half a model
+        temporary = f"{path}.tmp"
+        with open(temporary, "wb") as f:
             pickle.dump(self, f)
+        os.replace(temporary, path)
 
     @classmethod
     def load(cls, path: str) -> "RealtimeScorer":
+        """only load files this program wrote: unpickling runs code from the file."""
         with open(path, "rb") as f:
-            return pickle.load(f)
+            scorer = pickle.load(f)
+        if not isinstance(scorer, cls) or getattr(scorer, "version", None) != STATE_VERSION:
+            raise ValueError("saved model is from another version")
+        return scorer
 
 
-# avoid circular import from _parse_ts
-try:
-    import pandas as pd
-except ImportError:
-    pd = None  # type: ignore
+def _event_id(event: dict) -> int:
+    try:
+        return int(event.get("event_id") or 0)
+    except (ValueError, TypeError):
+        return 0
+
+
+def _within(times, now: float, seconds: float) -> int:
+    """how many fall in the window ending now. replayed logs may hold later ones, those are not counted."""
+    return sum(1 for t in times if now - seconds <= t <= now)

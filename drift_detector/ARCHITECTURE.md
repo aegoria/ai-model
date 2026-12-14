@@ -2,7 +2,7 @@
 
 notes on the drift model in `pipeline.py`. it gives each windows audit event a score between 0 and 1 for how far it is from the normal behaviour seen so far. input is `.evtx` or newline delimited json, loaded by `parse_logs.py`.
 
-this is separate from the live scoring path (`api_server.py`, `unified_engine.py`, `primary/`, `secondary/`), which the main [readme](../README.md) covers.
+this is separate from the live scoring path (`api_server.py`, `analysis.py`, `unified_engine.py`, `primary/`, `secondary/`), which the main [readme](../README.md) covers.
 
 ## why four detectors
 
