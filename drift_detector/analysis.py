@@ -57,6 +57,9 @@ TACTIC_CLASS = {
     "execution": "malicious_execution",
     "persistence": "persistence_mechanism",
     "privilege escalation": "privilege_escalation",
+    # att&ck 20 split defense evasion in two. the old name stays for reports made before
+    "stealth": "defense_evasion",
+    "defense impairment": "defense_evasion",
     "defense evasion": "defense_evasion",
     "credential access": "credential_compromise",
     "lateral movement": "valid_account_abuse",
