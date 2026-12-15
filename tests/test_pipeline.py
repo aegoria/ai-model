@@ -74,6 +74,12 @@ def test_watch_sends_again_what_the_dashboard_missed(services):
     assert services.polled == ["none", "none"]
 
 
+def test_imports_carry_their_source():
+    combined = orchestrator.merge({"report_id": "x", "incidents": []}, {}, "secrepo")
+    assert combined["report_name"] == "import secrepo" and combined["source"] == "secrepo"
+    assert orchestrator.merge({"incidents": []}, {})["source"] is None
+
+
 def test_engine_down_is_a_clear_error(tmp_path):
     with pytest.raises(orchestrator.PipelineError, match="not reachable"):
         orchestrator.run_pipeline("http://127.0.0.1:9", pdf_output=None)

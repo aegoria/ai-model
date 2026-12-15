@@ -39,6 +39,12 @@ def test_evidence_of_findings_is_not_learned(analyst, demo_report):
     assert len(analyst.engine.scorer._buffer) <= total - len(evidence)
 
 
+def test_logs_from_elsewhere_are_not_learned(analyst, demo_report):
+    before = len(analyst.engine.scorer._buffer)
+    result = analyst.analyze(demo_report, learn=False)
+    assert result["alerts"] and len(analyst.engine.scorer._buffer) == before
+
+
 def test_growing_report_keeps_alert_ids(analyst, demo_report):
     smaller = copy.deepcopy(demo_report)
     smaller["attack_timeline"]["events"] = smaller["attack_timeline"]["events"][:-20]

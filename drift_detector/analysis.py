@@ -57,6 +57,9 @@ TACTIC_CLASS = {
     "execution": "malicious_execution",
     "persistence": "persistence_mechanism",
     "privilege escalation": "privilege_escalation",
+    # att&ck 20 split defense evasion in two. the old name stays for reports made before
+    "stealth": "defense_evasion",
+    "defense impairment": "defense_evasion",
     "defense evasion": "defense_evasion",
     "credential access": "credential_compromise",
     "lateral movement": "valid_account_abuse",
@@ -90,11 +93,12 @@ class Analyst:
     # the analysis
     # ------------------------------------------------------------------
 
-    def analyze(self, report: dict) -> dict:
+    def analyze(self, report: dict, learn: bool = True) -> dict:
+        """learn=False for logs from somewhere else, which say nothing about what is normal here."""
         with self._lock:
             events = timeline_events(report)
             findings = _objects(report.get("findings"))
-            judged = self._judge(events, findings)
+            judged = self._judge(events, findings, learn)
 
             covered: set[str] = set()
             alerts = []
@@ -110,7 +114,7 @@ class Analyst:
             self._maybe_save()
             return result
 
-    def _judge(self, events: list[dict], findings: list[dict]) -> dict[str, dict]:
+    def _judge(self, events: list[dict], findings: list[dict], learning: bool = True) -> dict[str, dict]:
         """a result per event, in order. new events are scored, known ones are looked up."""
         # an attack must not become part of what the model thinks is normal
         suspicious = {
@@ -123,7 +127,7 @@ class Analyst:
         converted = [convert_event(e) for e in fresh.values()]
         rules = [self.engine.evaluate_rules(e) for e in converted]
         learn = [
-            key not in suspicious and self.engine.harmless(rule)
+            learning and key not in suspicious and self.engine.harmless(rule)
             for key, rule in zip(fresh, rules)
         ]
         scores = self.engine.scorer.score_many(converted, learn)
