@@ -4,6 +4,7 @@ pipeline_orchestrator.py
 connects the three services.
 
 one run:    rust scan > ai analysis > dashboard > pdf
+log files:  the same for files from elsewhere, which the model does not learn from
 watching:   the same without the pdf, again every time the rust engine sees something new
 
 urls and the ingest token come from flags, the environment or ai-model/.env:
@@ -97,6 +98,23 @@ def run_demo() -> dict:
         raise PipelineError(f"engine demo printed something that is not a report: {exc}") from exc
 
 
+def run_files(paths: list[str], year: int | None = None) -> dict:
+    """log files from somewhere else, analyzed by the engine's command line."""
+    binary = find_rust_binary()
+    command = [str(binary), "scan", *paths] + (["--year", str(year)] if year else [])
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=600,
+                                env={**os.environ, "AEGORIA_MAX_SCAN_LINES": "0"})
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise PipelineError(f"could not run the engine: {exc}") from exc
+    if result.returncode != 0:
+        raise PipelineError(f"the engine could not read the logs: {result.stderr.strip()[:300]}")
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise PipelineError(f"the engine printed something that is not a report: {exc}") from exc
+
+
 def _engine_error(exc: httpx.HTTPError, rust_url: str) -> PipelineError:
     if isinstance(exc, httpx.HTTPStatusError):
         try:
@@ -133,9 +151,10 @@ def load_report_file(path: str) -> dict:
 # ai service and dashboard
 # ---------------------------------------------------------------------------
 
-def analyze(client: httpx.Client, ai_url: str, report: dict) -> dict:
+def analyze(client: httpx.Client, ai_url: str, report: dict, learn: bool = True) -> dict:
     try:
-        response = client.post(f"{ai_url}/analyze", json=report, timeout=180.0)
+        params = None if learn else {"learn": "false"}
+        response = client.post(f"{ai_url}/analyze", json=report, params=params, timeout=300.0)
         response.raise_for_status()
         return response.json()
     except httpx.TransportError as exc:
@@ -147,7 +166,7 @@ def analyze(client: httpx.Client, ai_url: str, report: dict) -> dict:
         raise PipelineError(f"ai analysis failed: {exc}") from exc
 
 
-def merge(rust_report: dict, ai: dict) -> dict:
+def merge(rust_report: dict, ai: dict, source: str | None = None) -> dict:
     """the rust report with the ai's view added, in the shape the dashboard stores."""
     events = (rust_report.get("attack_timeline") or {}).get("events") or []
     live = rust_report.get("mode") == "stream"
@@ -157,10 +176,18 @@ def merge(rust_report: dict, ai: dict) -> dict:
     headline = incidents[0]["title"] if incidents else "nothing suspicious found"
     if len(incidents) > 1:
         headline += f", and {len(incidents) - 1} more"
+    if source:
+        name = f"import {source}"
+    elif live:
+        name = f"live session {str(rust_report.get('report_id'))[:8]}"
+    else:
+        name = f"aegoria_report_{compact}"
     return {
         **rust_report,
         # a live session is one report that keeps changing, so its name must not
-        "report_name": f"live session {str(rust_report.get('report_id'))[:8]}" if live else f"aegoria_report_{compact}",
+        "report_name": name,
+        # where logs from elsewhere came from, so they can be told apart and removed again
+        "source": source,
         "generated_at": at,
         "status": "live" if live else "complete",
         "summary": headline,
@@ -178,7 +205,7 @@ def store(client: httpx.Client, dashboard_url: str, combined: dict) -> dict | No
         return None
     try:
         response = client.post(
-            f"{dashboard_url}/reports", json=combined, headers={"X-Aegoria-Token": token}, timeout=60.0
+            f"{dashboard_url}/reports", json=combined, headers={"X-Aegoria-Token": token}, timeout=180.0
         )
         response.raise_for_status()
         return response.json()
@@ -201,10 +228,15 @@ def run_pipeline(
     skip_scan: bool = False,
     demo_mode: bool = False,
     report_file: str | None = None,
+    log_files: list[str] | None = None,
+    year: int | None = None,
+    source: str | None = None,
 ) -> dict:
     """run once, from logs to stored report, and return every intermediate result."""
     with httpx.Client() as client:
-        if report_file:
+        if log_files:
+            rust_report = run_files(log_files, year)
+        elif report_file:
             rust_report = load_report_file(report_file)
         elif demo_mode:
             rust_report = run_demo()
@@ -213,11 +245,11 @@ def run_pipeline(
         step("engine", f"{rust_report.get('events_processed', 0)} events, "
                        f"{len(rust_report.get('incidents') or [])} incidents, risk {rust_report.get('risk_score', 0)}")
 
-        ai = analyze(client, ai_url, rust_report)
+        ai = analyze(client, ai_url, rust_report, learn=not log_files)
         step("ai", f"{ai.get('ai_threat_classification')}, score {ai.get('ai_threat_score')}, "
                    f"{len(ai.get('alerts') or [])} alerts")
 
-        combined = merge(rust_report, ai)
+        combined = merge(rust_report, ai, source if log_files else None)
         stored = store(client, dashboard_url, combined)
         if stored:
             step("dashboard", f"report #{stored['id']}, {stored.get('logs_ingested', 0)} new events, "
@@ -280,11 +312,15 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--demo", action="store_true", help="use the engine's bundled sample logs")
     mode.add_argument("--watch", action="store_true", help="follow the logs and keep the dashboard up to date")
     mode.add_argument("--report-file", help="analyze a saved rust report")
+    mode.add_argument("--logs", nargs="+", metavar="PATH",
+                      help="analyze log files from elsewhere. the model does not learn from them")
     mode.add_argument("--skip-scan", action="store_true", help="use the engine's last report without a new scan")
     parser.add_argument("--rust-url", default=RUST_URL)
     parser.add_argument("--ai-url", default=AI_URL)
     parser.add_argument("--dashboard-url", default=DASHBOARD_URL)
     parser.add_argument("--pdf-output", default=PDF_OUTPUT)
+    parser.add_argument("--year", type=int, help="with --logs: the year of the newest line, for old logs")
+    parser.add_argument("--source", default="logs", help="with --logs: a short name the dashboard shows and removes them by")
     parser.add_argument("--no-pdf", action="store_true", help="do not write a pdf")
     return parser
 
@@ -304,6 +340,9 @@ def main(argv: list[str] | None = None) -> int:
                 skip_scan=args.skip_scan,
                 demo_mode=args.demo,
                 report_file=args.report_file,
+                log_files=args.logs,
+                year=args.year,
+                source=args.source,
             )
     except PipelineError as exc:
         print(f"\n  stopped: {exc}\n")

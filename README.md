@@ -49,6 +49,7 @@ python run_aegoria_demo.py --watch    # follow them live until you press ctrl c
 | :-- | :-- |
 | `--skip-scan` | use the engine's last report instead of starting a new scan |
 | `--report-file report.json` | analyze a report saved earlier |
+| `--logs file... [--year 2014] [--source name]` | analyze log files from another machine. the model does not learn from them, and the dashboard shows them under the source name |
 | `--rust-url`, `--ai-url`, `--dashboard-url` | use services running somewhere else |
 | `--pdf-output file.pdf`, `--no-pdf` | write the pdf somewhere other than `reports/`, or not at all |
 

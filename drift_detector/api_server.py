@@ -70,11 +70,11 @@ def create_app(state_dir: str | None = None) -> FastAPI:
         }
 
     @app.post("/analyze")
-    def analyze(report: Report):
+    def analyze(report: Report, learn: bool = True):
         data = report.model_dump()
         if len(timeline_events(data)) > MAX_TIMELINE_EVENTS:
             raise HTTPException(413, f"at most {MAX_TIMELINE_EVENTS} timeline events are accepted")
-        return analyst.analyze(data)
+        return analyst.analyze(data, learn)
 
     @app.get("/model/status")
     def model_status():
