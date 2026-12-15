@@ -1,4 +1,4 @@
-# drift model design
+## drift model design
 
 notes on the drift model in `pipeline.py`. it gives each windows audit event a score between 0 and 1 for how far it is from the normal behaviour seen so far. input is `.evtx` or newline delimited json, loaded by `parse_logs.py`.
 

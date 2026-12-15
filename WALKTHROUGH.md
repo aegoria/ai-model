@@ -1,4 +1,6 @@
-# ai-model walkthrough
+created, written and tested by **Anshuman Krishna YADAV** and **Orlando KODJO**.
+
+## ai-model walkthrough
 
 the second opinion of aegoria. the rust engine knows what attacks look like. this part knows what is **normal** on your machine, and says how unusual each event is. it also runs the pipeline that connects everything.
 
