@@ -1,4 +1,4 @@
-# ai-model
+## ai-model
 
 the machine learning part of [aegoria](https://github.com/aegoria). it takes the report produced by [aegoria-rust](https://github.com/aegoria/aegoria-rust), scores each event, checks it against a set of detection rules, and returns a verdict with alerts. this repo also contains the script that runs the whole pipeline end to end.
 
