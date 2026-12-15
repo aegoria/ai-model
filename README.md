@@ -2,6 +2,8 @@
 
 the machine learning part of [aegoria](https://github.com/aegoria). it takes the report produced by [aegoria-rust](https://github.com/aegoria/aegoria-rust), scores each event, checks it against a set of detection rules, and returns a verdict with alerts. this repo also contains the script that runs the whole pipeline end to end.
 
+new here? [WALKTHROUGH.md](WALKTHROUGH.md) explains it step by step, starting with how to run it.
+
 ## what's in here
 
 **a second opinion.** the rust engine knows attack patterns, so it can say what happened. the models here know what is normal on this system, so they can say how unusual it was. every finding of the engine becomes an alert with both views, and events the models find strange although no rule matched become alerts of their own.
