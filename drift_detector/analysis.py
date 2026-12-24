@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from rust_adapter import convert_event, timeline_events
 from unified_engine import UnifiedEngine
 
-MODEL_VERSION = "2.0.0"
+MODEL_VERSION = "3.0.0"
 # normal traffic scores around 0.1, so this is already far out. raising an alert on the model's word
 # alone takes more (`ml_threshold`), backing up a rule does not
 AGREES_AT = 0.5
@@ -132,6 +132,8 @@ class Analyst:
             for key, rule in zip(fresh, rules)
         ]
         scores = self.engine.scorer.score_many(converted, learn)
+        if learning:
+            self.engine.health.record_scores([s["anomaly_score"] for s in scores])
         if self.engine.scorer.ready and any(s["warming_up"] for s in scores):
             # the first events came before the model knew anything. now it can judge them too
             early = [i for i, s in enumerate(scores) if s["warming_up"]]
@@ -332,29 +334,20 @@ class Analyst:
     # ------------------------------------------------------------------
 
     def status(self) -> dict:
-        return {**self.engine.model_status(), "model_version": MODEL_VERSION}
+        return {**self.engine.health.status(), "model_version": MODEL_VERSION}
 
     def audit(self) -> dict:
-        """check the model for tampering now, instead of waiting for the weekly run."""
+        """was the model tampered with? runs once a week by itself, this is for right now."""
         with self._lock:
-            self.engine.health.daily_check()
-            result = self.engine.run_weekly()
-            self.save()
-            return result
+            return self.engine.run_weekly()
 
     def _maybe_save(self) -> None:
-        # the first time the model can judge anything, its self test should not wait
-        if self._untested() or (self._unsaved and time.monotonic() - self._saved_at >= SAVE_EVERY_SECONDS):
+        if self._unsaved and time.monotonic() - self._saved_at >= SAVE_EVERY_SECONDS:
             self.save()
-
-    def _untested(self) -> bool:
-        today = datetime.now(timezone.utc).date().isoformat()
-        ledger = self.engine.health.get_canary_ledger(1)
-        return self.engine.scorer.ready and not any(e.get("date") == today for e in ledger)
+            if self.engine.poison_detector.due():
+                self.engine.run_weekly()
 
     def save(self) -> None:
-        if self._untested():
-            self.engine.health.daily_check()
         self.engine.health.save()
         self._unsaved, self._saved_at = 0, time.monotonic()
 

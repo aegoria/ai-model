@@ -58,9 +58,10 @@ these are based on mitre att&ck and mostly cover windows events, which the engin
 
 - an online model can be pushed off course by feeding it crafted events until they look normal
 - so evidence of findings, and anything a rule objects to, is judged but never learned from
-- the model is tested on 15 known attacks, and if it stops recognizing them, learning is frozen
-- a frozen model keeps scoring but stops learning, and unfreezes when an audit passes again
-- `POST /model/audit` runs that check whenever you want
+- the model is tested on 15 known attacks after every training. when the last 20 results are too low together it stops learning and goes back to an older copy
+- a weekly audit also compares days and weeks, and the model with a copy from its first good day, and says when that is worth a look
+- a stopped model keeps scoring, and learns again a week later
+- `POST /model/audit` runs that audit whenever you want
 - logs imported from other machines are analyzed but never learned from
 
 ## the pipeline
@@ -80,7 +81,7 @@ these are based on mitre att&ck and mostly cover windows events, which the engin
 
 - `GET /health` says whether the model is ready or still learning
 - `POST /analyze` takes a report from the engine and returns the analysis
-- `GET /model/status` shows what the model has seen, whether it is frozen, and recent audits
+- `GET /model/status` shows what the model has seen, how its last tests went, whether it is stopped, and recent audits
 - `POST /model/audit` checks the model for tampering now
 - sending the same report twice gives the same alerts with the same ids, and teaches the model nothing new
 - very large reports are refused instead of slowing everything down

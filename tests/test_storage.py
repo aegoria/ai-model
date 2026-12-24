@@ -27,7 +27,7 @@ def test_pickles_of_an_earlier_version_are_never_opened(tmp_path, capsys):
     for name in names:
         (health / name).write_bytes(pickle.dumps(Planted(str(tmp_path / "code_ran"))))
     engine = UnifiedEngine(str(health), str(tmp_path / "alerts.jsonl"), str(tmp_path / "out"))
-    engine.scorer.score_many(normal_events(200))
+    engine.scorer.score_many(normal_events(1200))
     engine.run_weekly()
     engine.health.rollback()
 
@@ -41,16 +41,23 @@ def test_an_old_history_does_not_count_against_a_new_model(tmp_path):
     # days of a model that knew this system well, left by the version before
     good = [{"date": f"2026-12-0{d}", "mean_canary_score": 0.9, "canary_scores": [0.9] * 15} for d in range(1, 8)]
     (tmp_path / "canary_ledger.json").write_text(json.dumps(good))
-    health = ModelHealth(RealtimeScorer(), health_dir=str(tmp_path))
-    health.scorer.score_many(normal_events(200))
-    health.daily_check()
-    assert health.status_report()["canary_days"] == 1
+    health = ModelHealth(RealtimeScorer(), tmp_path)
+    health.scorer.score_many(normal_events(1200))
+    health.save()
+    assert health.status()["canary_days"] == 1
+
+
+def test_other_files_next_to_the_snapshots_do_no_harm(tmp_path):
+    (tmp_path / "snapshot_weekly_20261201_030000.json").write_text("{}")
+    health = ModelHealth(RealtimeScorer(), tmp_path)
+    health.scorer.score_many(normal_events(1200))
+    health.save()
+    assert health.status()["snapshots"] == 1 and health.rollback().startswith("snapshot_2")
 
 
 def test_a_file_that_cannot_be_used_is_kept_aside(tmp_path, capsys):
     newer = '{"model": {"version": 99}}'
     (tmp_path / "live_model.json").write_text(newer)
-    health = ModelHealth(RealtimeScorer(), health_dir=str(tmp_path))
-    health.save()
+    ModelHealth(RealtimeScorer(), tmp_path).save()
     assert (tmp_path / "live_model.unusable").read_text() == newer
     assert "version 99" in capsys.readouterr().out

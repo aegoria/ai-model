@@ -1,10 +1,17 @@
+import itertools
+import json
+import os
+import subprocess
+import sys
 import time
 
 import pandas as pd
 import pytest
-from conftest import normal_events
+from conftest import ROOT, normal_events
 
+from primary.model_health import CANARY_EVENTS
 from primary.rule_engine import RuleEngine
+from unified_engine import UnifiedEngine
 
 
 def login_failure(second: int, source: str = "192.0.2.1") -> dict:
@@ -91,30 +98,102 @@ def test_stored_alerts_can_be_asked_for_by_severity(engine):
 
 
 def test_daily_and_weekly_run(engine):
-    daily = engine.run_daily(pd.DataFrame(normal_events(300)))
-    assert len(daily["scored_df"]) == 300
+    daily = engine.run_daily(pd.DataFrame(normal_events(1200)))
+    assert len(daily["scored_df"]) == 1200
     assert daily["health_check"]["status"] == "HEALTHY"
-    assert engine.run_weekly()["verdict"] == "CLEAN"  # first run, saves the reference
+    assert engine.run_weekly()["verdict"] == "CLEAN"  # keeps a copy to compare with
+    second = engine.run_weekly()
+    assert second["verdict"] == "CLEAN" and second["signals"]["sensitivity_delta"] == 0
+
+
+def test_a_gap_in_a_log_is_not_a_name(engine):
+    # a table fills the gaps in its rows with nan
+    cleared = {"event_id": 1102, "timestamp": "2026-11-02T12:00:00Z", "computer": "ws1"}
+    result = engine.run_daily(pd.DataFrame([*normal_events(60), cleared]))
+    assert [(a.entity_name, a.entity_type) for a in result["alerts"]] == [("ws1", "host")]
+    assert "nan" not in engine.scorer.state()["seen"]["users"]
+
+
+def test_commands_on_a_console_with_few_letters(tmp_path):
+    log = tmp_path / "day.json"
+    log.write_text(json.dumps([*normal_events(60), {**MIMIKATZ, "SubjectUserName": "\u0438\u0432\u0430\u043d"}]), encoding="utf-8")
+
+    def run(*args):
+        done = subprocess.run([sys.executable, ROOT / "drift_detector" / "unified_engine.py", *args], cwd=tmp_path, capture_output=True,
+                              env={**os.environ, "PYTHONIOENCODING": "cp1252"}, encoding="cp1252", timeout=120)
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+    assert "????: Mimikatz" in run("--full", str(log))
+    alerts = run("--alerts", "--severity", "high")
+    assert json.loads(alerts)["entity_name"] == "\u0438\u0432\u0430\u043d"
+    assert json.loads(run("--status"))["ready"]
+    assert json.loads(run("--audit-history"))["verdict"] == "CLEAN"
+
+
+def taught(engine) -> None:
+    """someone found a way around the learning filter and feeds it attacks for days."""
+    engine.scorer.score_many([{**e, "timestamp": f"2026-11-{3 + i % 20:02}T10:00:00Z"} for i in range(330) for e in CANARY_EVENTS])
+
+
+def test_a_model_that_was_taught_attacks_is_stopped_and_put_back(engine, tmp_path):
+    engine.scorer.score_many(normal_events(1200))
+    taught(engine)
+    assert engine.health.is_frozen
+    [audit] = engine.poison_detector.history()
+    assert audit["verdict"] == "POISONED" and "went back to snapshot" in " ".join(audit["actions"])
+    # it stays that way in another process, and is not lifted by an audit that is due the next minute
+    later = UnifiedEngine(str(tmp_path / "health"), str(tmp_path / "alerts.jsonl"), str(tmp_path / "out"))
+    assert later.health.is_frozen and not later.poison_detector.due()
+    assert later.scorer.events_learned < 1200 and later.health.known_attacks() > 0.5
+    learned = later.scorer.events_learned
+    later.scorer.score_many(normal_events(100, seed=4))
+    assert later.scorer.events_learned == learned
+    # a week later nothing is wrong with the older copy
+    assert later.run_weekly()["verdict"] == "CLEAN" and not later.health.is_frozen
+
+
+def test_a_blind_spell_does_not_stop_the_model(engine, monkeypatch):
+    engine.scorer.score_many(normal_events(1200))
+    results = itertools.chain([0.7] * 20, [0.2] * 10, [0.7] * 20, [0.2] * 13, itertools.repeat(0.7))
+    monkeypatch.setattr(engine.health, "known_attacks", lambda: next(results))
+    for _ in range(62):
+        engine.scorer.after_training()
+        assert not engine.health.is_frozen
+    engine.scorer.after_training()
+    assert engine.health.is_frozen
+
+
+@pytest.mark.parametrize("seed", range(1, 5))
+def test_ordinary_traffic_never_stops_the_model(engine, seed):
+    for start in range(0, 3000, 250):
+        engine.scorer.score_many(normal_events(250, seed=seed * 100 + start))
+        assert engine.run_weekly()["verdict"] in ("CLEAN", "WATCH")
+    assert not engine.health.is_frozen
+    assert engine.health.status()["snapshots"] == 1     # one a week, not one per training
+
+
+def test_without_an_older_copy_it_only_stops(engine, monkeypatch):
+    monkeypatch.setattr(engine.health, "take_snapshot", lambda: None)
+    engine.scorer.score_many(normal_events(1200))
+    taught(engine)
+    assert engine.health.is_frozen
+    assert "no older copy" in " ".join(engine.poison_detector.history()[0]["actions"])
+    # and it does not start again by itself
+    assert engine.run_weekly()["verdict"] == "POISONED" and engine.health.is_frozen
+
+
+def test_signals_that_move_by_themselves_stop_nothing(engine):
+    engine.scorer.score_many(normal_events(1200))
+    # a week in which the known attacks score lower every day, as it happens on servers nobody tampered with
+    engine.health.canary_days = [{"date": f"2026-11-0{d}", "status": "HEALTHY", "mean_canary_score": 0.9 - d / 15, "tests": 4}
+                                 for d in range(1, 8)]
+    result = engine.run_weekly()
+    assert result["verdict"] == "WATCH" and "lower every day" in " ".join(result["findings"])
+    assert not engine.health.is_frozen and result["actions"] == ["kept a copy to compare with from now on"]
+
+
+def test_an_audit_before_the_first_result(engine):
+    engine.scorer.score_many(normal_events(1050))   # enough events, but not trained on them yet
+    assert not engine.health.grown and not engine.poison_detector.due()
     assert engine.run_weekly()["verdict"] == "CLEAN"
-
-
-def test_audit_catches_a_desensitised_model(engine):
-    from primary.model_health import CANARY_EVENTS
-    engine.scorer.score_many(normal_events(400))
-    engine.run_weekly()
-    # someone found a way around the learning filter and fed it attacks for days
-    engine.scorer.score_many([{**e, "timestamp": f"2026-11-{3 + i % 20:02}T10:00:00Z"}
-                              for i in range(140) for e in CANARY_EVENTS])
-    assert engine.run_weekly()["verdict"] in ("SUSPICIOUS", "POISONED")
-    assert engine.health.is_frozen
-
-
-def test_rollback_with_a_single_snapshot(engine):
-    engine.scorer.score_many(normal_events(200))
-    engine.health.take_snapshot("weekly")
-    seen = len(engine.scorer._buffer)
-    engine.scorer.score_many(normal_events(100, seed=4))
-    engine.health.freeze("test")
-    assert engine.health.rollback(-2)
-    assert len(engine.scorer._buffer) == seen
-    assert engine.health.is_frozen

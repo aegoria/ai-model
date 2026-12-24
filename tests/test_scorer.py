@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from conftest import normal_events
 
+from primary import realtime_scorer
 from primary.model_health import CANARY_EVENTS, ModelHealth
 from primary.realtime_scorer import RealtimeScorer
 
@@ -89,8 +90,22 @@ def test_a_damaged_file_is_refused(scorer, tmp_path, damage):
 
 
 def test_freeze_survives_a_restart(scorer, tmp_path):
-    health = ModelHealth(scorer, health_dir=str(tmp_path))
+    health = ModelHealth(scorer, tmp_path)
     health.freeze("test")
     health.save()
-    again = ModelHealth(RealtimeScorer(), health_dir=str(tmp_path))
-    assert again.is_frozen and again.status_report()["freeze_reason"] == "test"
+    again = ModelHealth(RealtimeScorer(), tmp_path)
+    assert again.is_frozen and again.status()["freeze_reason"] == "test"
+
+
+def test_made_up_names_do_not_fill_the_memory(monkeypatch, scorer):
+    monkeypatch.setattr(realtime_scorer, "MAX_NAMES", 200)
+    alice = {"event_id": 4624, "SubjectUserName": "alice", "computer": "web", "NewProcessName": "sshd"}
+    for n in range(500):
+        made_up = {"event_id": 4625, "SubjectUserName": f"user{n}" + "x" * 5_000, "computer": f"host{n}", "NewProcessName": f"p{n}"}
+        scorer.score_many([{**e, "timestamp": f"2026-12-08T10:{n // 60:02}:{n % 60:02}Z"} for e in (made_up, alice)])
+    state = scorer.state()
+    kept = [*state["seen"].values(), state["activity"]["user"], state["activity"]["failed"]]
+    assert all(len(names) <= 200 for names in kept)
+    assert max(len(name) for name in state["seen"]["users"]) <= 200
+    # whoever is really here is not pushed out by them
+    assert not scorer.score_event({**alice, "timestamp": "2026-12-08T10:30:00Z"})["novelty_flags"]

@@ -81,7 +81,7 @@ def create_app(state_dir: str | None = None, token: str | None = None) -> FastAP
 
     @app.get("/model/status")
     def model_status():
-        return {**analyst.status(), "audits": analyst.engine.get_audit_history()[-5:]}
+        return {**analyst.status(), "audits": analyst.engine.poison_detector.history()[-5:]}
 
     @app.post("/model/audit")
     def model_audit():
