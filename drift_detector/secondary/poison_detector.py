@@ -199,7 +199,7 @@ class PoisonDetector:
         self,
         health,
         audit_log_path:    str = "./primary_health/poison_audit_log.jsonl",
-        ref_snapshot_path: str = "./primary_health/reference_snapshot.pkl",
+        ref_snapshot_path: str = "./primary_health/reference_snapshot.json",
     ):
         self.health            = health
         self.audit_log_path    = Path(audit_log_path)
@@ -595,7 +595,7 @@ class PoisonDetector:
             from primary.realtime_scorer import RealtimeScorer
             try:
                 self._ref_scorer = RealtimeScorer.load(str(self.ref_snapshot_path))
-            except Exception as e:
+            except ValueError as e:
                 print(f"  [PoisonDetector] reference snapshot unusable: {e}")
         return self._ref_scorer is not None
 

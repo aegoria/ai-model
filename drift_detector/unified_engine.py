@@ -118,7 +118,6 @@ class UnifiedEngine:
         self.output_dir = output_dir
 
         # ── primary model components ───────────────────────────────────
-        self.scorer  = RealtimeScorer(contamination=contamination)
         self.rules   = RuleEngine()
         self.alerts  = AlertGenerator(
             alert_path           = alert_path,
@@ -127,22 +126,23 @@ class UnifiedEngine:
             rule_threshold       = rule_threshold,
         )
 
-        # `ModelHealth` wraps the scorer, exposing it to the secondary
-        self.health = ModelHealth(scorer=self.scorer, health_dir=health_dir)
+        # `ModelHealth` keeps the scorer and picks up what an earlier run saved
+        self.health = ModelHealth(scorer=RealtimeScorer(contamination=contamination), health_dir=health_dir)
 
         # ── secondary model component ──────────────────────────────────
         self.poison_detector = PoisonDetector(
             health            = self.health,
             audit_log_path    = str(Path(health_dir) / "poison_audit_log.jsonl"),
-            ref_snapshot_path = str(Path(health_dir) / "reference_snapshot.pkl"),
+            ref_snapshot_path = str(Path(health_dir) / "reference_snapshot.json"),
         )
 
         # failed logins per source, for the burst rule
         self._failures: dict[str, deque] = {}
         self._quiet_until = 0.0
 
-        # try to load a previously saved scorer state
-        self._try_load_scorer(health_dir)
+    @property
+    def scorer(self) -> RealtimeScorer:
+        return self.health.scorer   # a rollback puts another one in its place
 
     # ------------------------------------------------------------------
     # daily workflow  (called every day)
@@ -197,7 +197,7 @@ class UnifiedEngine:
         print(f"\n  Output saved → {out_path}")
 
         # 6. persist scorer state so weekly audit can inspect it
-        self._save_scorer(self.health.health_dir)
+        self.health.save()
 
         self.alerts.print_summary()
         self._daily_summary(scored_df, day_alerts, health_check)
@@ -365,19 +365,6 @@ class UnifiedEngine:
         p.parent.mkdir(parents=True, exist_ok=True)
         with open(p, "a") as f:
             f.write(json.dumps(alert.to_dict()) + "\n")
-
-    def _save_scorer(self, health_dir) -> None:
-        self.scorer.save(str(Path(health_dir) / "live_scorer.pkl"))
-
-    def _try_load_scorer(self, health_dir: str) -> None:
-        path = Path(health_dir) / "live_scorer.pkl"
-        if path.exists():
-            try:
-                self.scorer = RealtimeScorer.load(str(path))
-                self.health.scorer = self.scorer
-                print(f"[Engine] Loaded saved primary model from {path}")
-            except Exception as exc:
-                print(f"[Engine] Saved model not usable, starting fresh: {exc}")
 
     @staticmethod
     def _load(source) -> pd.DataFrame:

@@ -63,6 +63,7 @@ a model that keeps learning can be attacked: feed it crafted events slowly, unti
 | never learn from attacks | events that are proof of a finding, or that a rule objects to, are judged but never learned |
 | never learn from imports | logs from other machines (`--logs`) are only judged, so a strange server cannot change what is normal here |
 | test itself | the model is regularly tested on 15 known attacks. if it stops recognizing them, learning stops (`secondary/poison_detector.py`) |
+| keep no code on disk | what it learned is saved as plain numbers in json, so nobody can plant code in the saved model (`storage.py`) |
 
 ## 5. the pipeline script
 

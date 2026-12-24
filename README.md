@@ -124,7 +124,9 @@ python drift_detector/unified_engine.py --status
 
 the service keeps what it has learned in `drift_detector/primary_health/`, or under `AEGORIA_AI_STATE`. it is created on the first run and not committed. to start fresh, stop the service and delete that folder. a frozen model keeps scoring but stops learning. it unfreezes when an audit passes, so if it was frozen for good reason, deleting the state is the way out.
 
-the model files are python pickles, which can run code when opened. only use ones this service wrote itself.
+`live_model.json` holds the rows of numbers the models were trained on, not the models. they are trained again when the service starts, which takes less than a second and gives the same scores to the last digit.
+
+**coming from an earlier version:** it kept python pickles (`*.pkl`), and opening one of those runs whatever code is in it. they are never opened any more. the service says so when it finds some, and the model learns again: it judges nothing until it has seen 50 events, and rules and findings work meanwhile. the old files are left where they are, delete them when you like.
 
 ## tests
 
@@ -145,6 +147,7 @@ they check, among other things, that normal traffic stays quiet, known attacks s
 | `drift_detector/analysis.py` | combines the engine's findings with the models' view |
 | `drift_detector/rust_adapter.py` | converts rust events into model input |
 | `drift_detector/unified_engine.py` | ties the primary and secondary models together |
+| `drift_detector/storage.py` | what is kept on disk |
 | `drift_detector/primary/` | scorer, rule engine, alert handling |
 | `drift_detector/secondary/poison_detector.py` | the weekly integrity check |
 | `drift_detector/report_pdf.py` | pdf output |

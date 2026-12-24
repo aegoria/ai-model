@@ -22,8 +22,6 @@ was, which the health checks depend on: they score known attacks, and those must
 from __future__ import annotations
 
 import collections
-import os
-import pickle
 import re
 import time
 from datetime import datetime, timezone
@@ -35,8 +33,10 @@ from sklearn.kernel_approximation import Nystroem
 from sklearn.linear_model import SGDOneClassSVM
 from sklearn.preprocessing import StandardScaler
 
-# bump when features or attributes change, so old saved models are rebuilt instead of misread
-STATE_VERSION = 2
+from storage import read_json, write_json
+
+# bump when the features or the saved fields change, so an old file is refused instead of misread
+STATE_VERSION = 3
 
 BUFFER_SIZE = 2_000     # events kept for training
 UPDATE_INTERVAL = 200   # retrain after this many new events
@@ -115,7 +115,6 @@ class RealtimeScorer:
         nu: float = 0.05,
         random_state: int = 42,
     ):
-        self.version = STATE_VERSION
         self.contamination = contamination
         self.update_interval = update_interval
         self.nu = nu
@@ -128,6 +127,7 @@ class RealtimeScorer:
         self._buffer: collections.deque = collections.deque(maxlen=buffer_size)
         self._event_count = 0
         self._since_retrain = 0
+        self._trained_on = np.empty((0, FEATURE_DIM))   # the buffer as it was at the last retrain
 
         self._scaler: StandardScaler | None = None
         self._forest: IsolationForest | None = None
@@ -269,10 +269,10 @@ class RealtimeScorer:
             self._svm.partial_fit(self._kernel.transform(self._scaler.transform(matrix)))
         due = not self.ready or self._since_retrain >= self.update_interval
         if due and len(self._buffer) >= WARMUP_EVENTS:
-            self._retrain()
+            self._train(np.array(self._buffer))
 
-    def _retrain(self) -> None:
-        data = np.array(self._buffer)
+    def _train(self, data: np.ndarray) -> None:
+        """the same rows always give the same models, which is what lets a restart rebuild them."""
         scaler = StandardScaler().fit(data)
         scaled = scaler.transform(data)
         forest = IsolationForest(
@@ -284,6 +284,7 @@ class RealtimeScorer:
         mapped = kernel.transform(scaled)
         svm = SGDOneClassSVM(nu=self.nu, random_state=self.random_state).fit(mapped)
 
+        self._trained_on = data
         self._scaler, self._forest, self._kernel, self._svm = scaler, forest, kernel, svm
         self._typical = np.median(data, axis=0)
         self._spread = np.maximum(data.std(axis=0), _FLOORS)
@@ -419,21 +420,76 @@ class RealtimeScorer:
             "seen_hosts": len(self._seen_hosts),
         }
 
+    def state(self) -> dict:
+        """
+        everything a restart needs, as plain numbers and names. the models themselves are not in it:
+        they are trained again on the rows they were trained on. only the svm moved on after that.
+        """
+        since = min(self._since_retrain, len(self._buffer))
+        rows = [*self._trained_on, *list(self._buffer)[len(self._buffer) - since:]]
+        return {
+            "version": STATE_VERSION,
+            "settings": {
+                "contamination": self.contamination, "update_interval": self.update_interval,
+                "buffer_size": self._buffer.maxlen, "nu": self.nu, "random_state": self.random_state,
+            },
+            "frozen": self._freeze_reason if self._frozen else None,
+            "events": self._event_count,
+            "trained_on": len(self._trained_on),
+            "rows": [row.tolist() for row in rows],
+            "svm": {"coef": self._svm.coef_.tolist(), "offset": self._svm.offset_.tolist(), "t": float(self._svm.t_)}
+            if self.ready else None,
+            "activity": {
+                "user": {name: list(times) for name, times in self._rate_user.items()},
+                "failed": {name: list(times) for name, times in self._rate_failed.items()},
+                "all": list(self._rate_global),
+            },
+            "seen": {
+                "users": sorted(self._seen_users), "hosts": sorted(self._seen_hosts),
+                "programs": sorted(self._seen_procs), "pairs": sorted(self._seen_edges),
+            },
+        }
+
+    @classmethod
+    def from_state(cls, state: dict) -> "RealtimeScorer":
+        if state["version"] != STATE_VERSION:
+            raise ValueError(f"it is a version {state['version']} file, this program writes version {STATE_VERSION}")
+        scorer = cls(**state["settings"])
+        rows, trained_on = np.array(state["rows"], dtype=float).reshape(-1, FEATURE_DIM), state["trained_on"]
+        if not np.isfinite(rows).all() or not 0 <= trained_on <= len(rows):
+            raise ValueError("its rows are not what a model was trained on")
+        if trained_on:
+            scorer._train(rows[:trained_on])
+            coef, offset = np.array(state["svm"]["coef"], dtype=float), np.array(state["svm"]["offset"], dtype=float)
+            if coef.shape != scorer._svm.coef_.shape or offset.shape != (1,):
+                raise ValueError("the svm does not fit the rows it was trained on")
+            scorer._svm.coef_, scorer._svm.offset_, scorer._svm.t_ = coef, offset, state["svm"]["t"]
+        scorer._buffer.extend(rows)
+        scorer._since_retrain = len(rows) - trained_on
+        scorer._event_count = state["events"]
+        scorer._frozen, scorer._freeze_reason = state["frozen"] is not None, state["frozen"] or ""
+
+        activity, seen = state["activity"], state["seen"]
+        scorer._rate_user = {name: collections.deque(times, maxlen=500) for name, times in activity["user"].items()}
+        scorer._rate_failed = {name: collections.deque(times, maxlen=100) for name, times in activity["failed"].items()}
+        scorer._rate_global.extend(activity["all"])
+        scorer._seen_users, scorer._seen_hosts = set(seen["users"]), set(seen["hosts"])
+        scorer._seen_procs, scorer._seen_edges = set(seen["programs"]), {(user, host) for user, host in seen["pairs"]}
+        return scorer
+
     def save(self, path: str) -> None:
-        # written aside and swapped in, so a crash never leaves half a model
-        temporary = f"{path}.tmp"
-        with open(temporary, "wb") as f:
-            pickle.dump(self, f)
-        os.replace(temporary, path)
+        write_json(path, self.state())
 
     @classmethod
     def load(cls, path: str) -> "RealtimeScorer":
-        """only load files this program wrote: unpickling runs code from the file."""
-        with open(path, "rb") as f:
-            scorer = pickle.load(f)
-        if not isinstance(scorer, cls) or getattr(scorer, "version", None) != STATE_VERSION:
-            raise ValueError("saved model is from another version")
-        return scorer
+        """a ValueError says why a file cannot be used."""
+        state = read_json(path)
+        if state is None:
+            raise ValueError(f"there is no {path}")
+        try:
+            return cls.from_state(state)
+        except (KeyError, TypeError, AttributeError) as problem:
+            raise ValueError(f"something is missing in it or has the wrong shape: {problem!r}") from problem
 
 
 def _event_id(event: dict) -> int:

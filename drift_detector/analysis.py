@@ -350,10 +350,10 @@ class Analyst:
         return self.engine.scorer.ready and not any(e.get("date") == today for e in ledger)
 
     def save(self) -> None:
-        self.engine._save_scorer(self.engine.health.health_dir)
-        self._unsaved, self._saved_at = 0, time.monotonic()
         if self._untested():
             self.engine.health.daily_check()
+        self.engine.health.save()
+        self._unsaved, self._saved_at = 0, time.monotonic()
 
 
 def _merge_reasons(lists, limit: int = 4) -> list[dict]:

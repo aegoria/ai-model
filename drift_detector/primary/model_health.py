@@ -38,12 +38,15 @@ scored, never learned: teaching the model its own test would make it blind to ex
 
 from __future__ import annotations
 
-import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+
+from storage import mention_pickles, read_json, write_json
+
+from .realtime_scorer import RealtimeScorer
 
 
 # ---------------------------------------------------------------------------
@@ -187,13 +190,35 @@ class ModelHealth:
         # found again after a restart, otherwise a rollback would have nothing to go back to
         self._snapshots: list  = [       # list of (timestamp, path) tuples, oldest first
             (p.stem.split("_", 2)[2], str(p))
-            for p in sorted(self.health_dir.glob("snapshot_*_*.pkl"),
+            for p in sorted(self.health_dir.glob("snapshot_*_*.json"),
                             key=lambda p: p.stem.split("_", 2)[2])
         ]
-        self._canary_ledger_path = self.health_dir / "canary_ledger.json"
-        self._score_ledger_path  = self.health_dir / "score_ledger.json"
-        self._canary_ledger: list[dict]  = self._load_json(self._canary_ledger_path)
-        self._score_ledger:  list[dict]  = self._load_json(self._score_ledger_path)
+        # kept in the same file as the model. days of an older model would make a new one look
+        # as if it were losing its grip
+        self._canary_ledger: list[dict]  = []
+        self._score_ledger:  list[dict]  = []
+        self._live_path = self.health_dir / "live_model.json"
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            saved = read_json(self._live_path)
+            if saved is None:
+                mention_pickles(self.health_dir)
+                return
+            self.scorer = RealtimeScorer.from_state(saved["model"])
+            self._canary_ledger, self._score_ledger = saved["canary_days"], saved["score_days"]
+            print(f"[ModelHealth] Loaded the model from {self._live_path}")
+        except (ValueError, KeyError, TypeError, AttributeError) as problem:
+            aside = self._live_path.with_suffix(".unusable")
+            os.replace(self._live_path, aside)
+            print(f"[ModelHealth] the saved model cannot be used, it is now called {aside}. "
+                  f"the model learns again. what is wrong with it: {problem!r}")
+
+    def save(self) -> None:
+        write_json(self._live_path, {
+            "model": self.scorer.state(), "canary_days": self._canary_ledger, "score_days": self._score_ledger,
+        })
 
     # ------------------------------------------------------------------
     # daily operations (called by the primary's batch runner)
@@ -236,7 +261,6 @@ class ModelHealth:
             # one entry per day: the weekly audit fits a trend over days
             self._canary_ledger = [e for e in self._canary_ledger if e.get("date") != today]
             self._canary_ledger.append(entry)
-        self._save_json(self._canary_ledger_path, self._canary_ledger)
 
         # 3. weekly snapshot on sunday (weekday 6)
         if datetime.now(timezone.utc).weekday() == 6:
@@ -274,7 +298,6 @@ class ModelHealth:
             "hist":  np.histogram(arr, bins=10, range=(0, 1))[0].tolist(),
         }
         self._score_ledger.append(entry)
-        self._save_json(self._score_ledger_path, self._score_ledger)
 
     # ------------------------------------------------------------------
     # snapshot management
@@ -282,11 +305,11 @@ class ModelHealth:
 
     def take_snapshot(self, label: str = "manual") -> str:
         """
-        save a pickled copy of the current scorer as a clean checkpoint.
+        save a copy of the current scorer as a clean checkpoint.
         returns the snapshot path.
         """
         ts   = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        path = self.health_dir / f"snapshot_{label}_{ts}.pkl"
+        path = self.health_dir / f"snapshot_{label}_{ts}.json"
         self.scorer.save(str(path))
         self._snapshots.append((ts, str(path)))
         # keep only last 4 snapshots to save disk
@@ -309,8 +332,6 @@ class ModelHealth:
 
         returns true on success.
         """
-        from .realtime_scorer import RealtimeScorer
-
         if not self._snapshots:
             print("[ModelHealth] ROLLBACK FAILED: no snapshots available.")
             return False
@@ -323,14 +344,12 @@ class ModelHealth:
 
         try:
             restored = RealtimeScorer.load(path)
-            # copy state back onto the live scorer. a freeze outlives the rollback: whoever fed the
-            # model bad events may still be at it
-            frozen, reason = self.scorer._frozen, self.scorer._freeze_reason
-            self.scorer.__dict__.update(restored.__dict__)
-            self.scorer._frozen, self.scorer._freeze_reason = frozen, reason
+            # a freeze outlives the rollback: whoever fed the model bad events may still be at it
+            restored._frozen, restored._freeze_reason = self.scorer._frozen, self.scorer._freeze_reason
+            self.scorer = restored
             print(f"[ModelHealth] ✓ ROLLBACK to {path} - scorer restored to {ts}")
             return True
-        except Exception as e:
+        except ValueError as e:
             print(f"[ModelHealth] ROLLBACK ERROR: {e}")
             return False
 
@@ -418,18 +437,3 @@ class ModelHealth:
         if mean_score >= CANARY_CRITICAL_THRESHOLD:
             return "CRITICAL"
         return "COMPROMISED"
-
-    @staticmethod
-    def _load_json(path: Path) -> list:
-        if path.exists():
-            try:
-                with open(path) as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return []
-
-    @staticmethod
-    def _save_json(path: Path, data: list) -> None:
-        with open(path, "w") as f:
-            json.dump(data, f, indent=2)

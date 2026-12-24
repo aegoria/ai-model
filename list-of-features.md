@@ -96,6 +96,7 @@ these are based on mitre att&ck and mostly cover windows events, which the engin
 - the service only answers this machine, and not the web pages open in its browser. with `AEGORIA_SERVICE_TOKEN` it answers whoever sends the token
 - the dashboard only accepts reports that carry the shared token
 - what the model learned stays in a local folder, and deleting it starts fresh
+- it is kept as plain numbers in json. nothing in that folder can run code when the service opens it
 
 ## tests
 
