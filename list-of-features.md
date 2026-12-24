@@ -88,7 +88,9 @@ these are based on mitre att&ck and mostly cover windows events, which the engin
 ## offline tools
 
 - `unified_engine.py` runs daily and weekly checks, lists alerts by severity and shows the status, without the api
-- a separate drift model built from four smaller detectors analyzes windows audit logs offline, through `batch_runner.py` and `baseline_profiler.py`
+- a separate drift model built from four smaller detectors analyzes windows audit logs offline
+  - `batch_runner.py` stores logs by day and scores each day against the ones before it
+  - `baseline_profiler.py` and `long_term_monitor.py` find accounts whose habits change slowly
 
 ## safety and privacy
 

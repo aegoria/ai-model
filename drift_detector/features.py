@@ -38,7 +38,11 @@ _OFFICE_APPS   = {"winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "on
 # shared helpers
 # ---------------------------------------------------------------------------
 
-def _ensure_types(df: pd.DataFrame) -> pd.DataFrame:
+def in_order(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    sorted by time, with real dates and numbers. every feature set comes out in this order, so
+    whatever is put next to them has to go through here first.
+    """
     df = df.copy()
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
     df["event_id"]  = pd.to_numeric(df["event_id"],  errors="coerce").fillna(0).astype(int)
@@ -135,7 +139,7 @@ def _cumulative_nunique(
 
 def build_user_features(df: pd.DataFrame) -> pd.DataFrame:
     """rolling 1-hour user behaviour stats via groupby + sliding window."""
-    df = _ensure_types(df)
+    df = in_order(df)
 
     user = _safe_col(df, "SubjectUserName").fillna(
                _safe_col(df, "user", "UNKNOWN")).fillna("UNKNOWN").astype(str)
@@ -236,7 +240,7 @@ def _vectorised_entropy(series: pd.Series) -> np.ndarray:
 
 def build_process_features(df: pd.DataFrame) -> pd.DataFrame:
     """vectorised process / command-line features via pandas .str methods."""
-    df = _ensure_types(df)
+    df = in_order(df)
 
     cmdline  = _safe_col(df, "CommandLine",      "").fillna("").astype(str)
     procname = _safe_col(df, "NewProcessName",   "").fillna("").astype(str)
@@ -268,7 +272,7 @@ def build_process_features(df: pd.DataFrame) -> pd.DataFrame:
 
 def build_graph_features(df: pd.DataFrame) -> pd.DataFrame:
     """graph edge features via the same sliding-window pointer scan."""
-    df = _ensure_types(df)
+    df = in_order(df)
 
     src      = _safe_col(df, "SubjectUserName", "").fillna("").astype(str)
     dst_user = _safe_col(df, "TargetUserName",  "").fillna("").astype(str)
@@ -315,12 +319,12 @@ def build_graph_features(df: pd.DataFrame) -> pd.DataFrame:
 
 def build_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
     """time-of-day and inter-event features, fully vectorised."""
-    df   = _ensure_types(df)
+    df   = in_order(df)
     ts   = df["timestamp"]
     user = _safe_col(df, "SubjectUserName", "UNKNOWN").fillna("UNKNOWN").astype(str)
 
     hour = ts.dt.hour
-    dow  = ts.dt.dayofweek
+    dow  = ts.dt.day_of_week
 
     # inter-event gap per user via groupby diff - o(n log n)
     tmp = pd.DataFrame({"ts": ts.values, "user": user.values}, index=df.index)

@@ -31,9 +31,9 @@ flowchart TB
 
 **process** (`detectors/process.py`) combines tf idf over character 2 to 4 grams of the command line with eight numeric features, then runs an isolation forest. character grams pick up things like `-enc` or `iex` even when an attacker changes the surrounding tokens. the numeric features include entropy, which catches base64 payloads, and whether the parent process is an office application.
 
-**lateral movement** (`detectors/lateral.py`) looks at authentication as a graph: how many hosts a source reaches, how many sources reach a host, and whether a given source to destination edge is new. a credential suddenly used on a host it has never touched shows up clearly as a new edge. `explain()` returns a short reason for each flagged event.
+**lateral movement** (`detectors/lateral.py`) looks at authentication as a graph: how many hosts a source reaches, how many sources reach a host, and whether a given source to destination edge is new. a credential suddenly used on a host it has never touched shows up clearly as a new edge.
 
-**time of day** (`detectors/temporal.py`) fits a gaussian mixture on nine time features. normal activity usually has several peaks (morning, core hours, maybe late evening), and a mixture can learn each one. hour of day is encoded with sine and cosine so 23:59 and 00:01 count as close. with fewer than 50 samples it falls back to a z score.
+**time of day** (`detectors/temporal.py`) fits a gaussian mixture on eight time features. normal activity usually has several peaks (morning, core hours, maybe late evening), and a mixture can learn each one. hour of day is encoded with sine and cosine so 23:59 and 00:01 count as close. with fewer than 50 samples it falls back to a z score.
 
 ## combining scores
 
@@ -43,22 +43,38 @@ the default weights are 0.35 for process, 0.25 each for user behaviour and later
 
 scores map to severities as follows: 0.85 and above is critical, 0.65 to 0.85 high, 0.40 to 0.65 medium, and anything lower is low.
 
+each detector's scores are relative to the events scored together: the strangest one gets a 1, even on a day when nothing happened. so read the result as an order, not as an alarm.
+
 ## usage
 
-score a single file, fitting and scoring on the same data (useful for looking back at one capture):
+look back at a single capture, fitting and scoring on the same data:
 
-```python
-pipeline = DriftDetectionPipeline()
-result = pipeline.run("audit.json")
+```bash
+python pipeline.py audit.json
 ```
 
-or fit on a period you trust and score newer events, saving the models in between:
+or store logs day by day and score each day against the ones before it:
 
-```python
-pipeline.run_incremental(baseline_df, live_df)
-pipeline.save_models("./models/")
-pipeline.load_models("./models/")
+```bash
+python batch_runner.py --ingest logs/2026-12-01.json logs/2026-12-02.json
+python batch_runner.py --ingest logs/today.json                      # learns from the last 7 days
+python batch_runner.py --score-only other.json --use-saved-models    # what was learned last time
 ```
+
+what a detector learned is saved as the rows it was fitted on, in `models/*.json`, and fitted again when it is loaded. pickles of earlier versions are not opened, because opening one can run code.
+
+## slow changes
+
+an account that changes a little every day never has a strange event. for that there is a second way through the same stored logs:
+
+```bash
+python baseline_profiler.py --until 2026-12-01    # what each account usually does
+python long_term_monitor.py --reprocess-all       # every stored day against that
+python long_term_monitor.py                       # from cron, once a day
+python long_term_monitor.py --show-entity wardog
+```
+
+`drift_comparator.py` compares hours, weekdays, kinds of event, numbers and names with the profile and gives a score from 0 to 1. the monitor writes it to `drift_ledger.csv` and looks for scores that keep rising, jump, or stay high.
 
 ## tuning
 
@@ -75,9 +91,14 @@ features.py        feature engineering for all four detectors
 fusion.py          score combination
 pipeline.py        the pipeline and its command line
 detectors/
-  base.py          shared detector interface
+  base.py          fitting, scoring, saving and loading
+  forest.py        the isolation forest three of them use
   ueba.py
   process.py
   lateral.py
   temporal.py
+parse_logs.py      reads .evtx and json
+log_store.py       events on disk, one csv per day
+batch_runner.py    store, learn, score
+baseline_profiler.py, drift_comparator.py, long_term_monitor.py    slow changes
 ```

@@ -152,7 +152,7 @@ they check, among other things, that normal traffic stays quiet, known attacks s
 | `drift_detector/secondary/poison_detector.py` | the weekly integrity check |
 | `drift_detector/report_pdf.py` | pdf output |
 
-`drift_detector/pipeline.py` is a separate drift model built from four smaller detectors, used by `batch_runner.py` and `baseline_profiler.py` for offline analysis of windows audit logs. the live service doesn't use it. [architecture.md](drift_detector/ARCHITECTURE.md) describes how it works.
+`drift_detector/pipeline.py` is a separate drift model built from four smaller detectors, for windows audit logs on disk. `batch_runner.py` scores a day against the ones before it, `long_term_monitor.py` finds accounts that change slowly. the live service doesn't use any of it. [architecture.md](drift_detector/ARCHITECTURE.md) describes how it works and how to run it.
 
 ## limitations
 
