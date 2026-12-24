@@ -80,7 +80,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from primary.realtime_scorer  import RealtimeScorer
 from primary.rule_engine       import RuleEngine
-from primary.alert_generator   import AlertGenerator, Alert
+from primary.alert_generator   import SEVERITIES, AlertGenerator, Alert
 from primary.model_health      import ModelHealth
 from secondary.poison_detector import PoisonDetector
 
@@ -120,10 +120,7 @@ class UnifiedEngine:
         # ── primary model components ───────────────────────────────────
         self.rules   = RuleEngine()
         self.alerts  = AlertGenerator(
-            alert_path           = alert_path,
-            dedup_window_minutes = dedup_minutes,
-            ml_threshold         = ml_threshold,
-            rule_threshold       = rule_threshold,
+            alert_path, ml_threshold=ml_threshold, rule_threshold=rule_threshold, quiet_minutes=dedup_minutes
         )
 
         # `ModelHealth` keeps the scorer and picks up what an earlier run saved
@@ -199,7 +196,6 @@ class UnifiedEngine:
         # 6. persist scorer state so weekly audit can inspect it
         self.health.save()
 
-        self.alerts.print_summary()
         self._daily_summary(scored_df, day_alerts, health_check)
 
         return {
@@ -268,7 +264,7 @@ class UnifiedEngine:
     def _raise(self, event: dict, ml_result: dict, rules: dict) -> Alert | None:
         if time.monotonic() < self._quiet_until:
             return None
-        return self.alerts.process_primary_result(event, ml_result, rules)
+        return self.alerts.process(event, ml_result, rules)
 
     def _count_failures(self, event: dict) -> int:
         if str(event.get("event_id")) not in ("4625", "4771"):
@@ -287,15 +283,8 @@ class UnifiedEngine:
     # query
     # ------------------------------------------------------------------
 
-    def get_alerts(
-        self,
-        severity: str | None = None,
-        entity:   str | None = None,
-        last_n:   int        = 50,
-    ) -> list[dict]:
-        return self.alerts.load_alerts(
-            severity=severity, entity=entity, last_n=last_n
-        )
+    def get_alerts(self, severity: str | None = None, entity: str | None = None) -> list[dict]:
+        return self.alerts.load(severity, entity)
 
     def get_audit_history(self) -> list[dict]:
         return self.poison_detector.load_audit_history()
@@ -361,10 +350,7 @@ class UnifiedEngine:
             final_score   = audit.poison_score,
             novelty_flags = audit.findings,
         )
-        p = Path(self.alerts.alert_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p, "a") as f:
-            f.write(json.dumps(alert.to_dict()) + "\n")
+        self.alerts.store(alert)
 
     @staticmethod
     def _load(source) -> pd.DataFrame:
@@ -441,7 +427,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--status",        action="store_true",
                       help="Print primary model health status")
 
-    p.add_argument("--severity",       default=None)
+    p.add_argument("--severity",       default=None, type=str.upper, choices=SEVERITIES)
     p.add_argument("--entity",         default=None)
     p.add_argument("--health-dir",     default="./primary_health")
     p.add_argument("--alert-path",     default="./alerts.jsonl")

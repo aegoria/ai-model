@@ -32,7 +32,8 @@ MODEL_VERSION = "2.0.0"
 # alone takes more (`ml_threshold`), backing up a rule does not
 AGREES_AT = 0.5
 MAX_REMEMBERED = 60_000     # events whose result is kept
-MAX_UNUSUAL_ALERTS = 100    # alerts raised by the model alone, per report
+MAX_RULE_ALERTS = 1_000     # alerts from this repo's rules, per report. the dashboard takes 5,000 in all,
+MAX_UNUSUAL_ALERTS = 100    # and the engine sends at most 2,000 findings. this many from the model alone
 SAVE_EVERY_SECONDS = 30
 
 NAMESPACE = uuid.UUID("5f0c3a52-9d0e-4a53-8f5e-0d6c1f1b7a10")
@@ -195,7 +196,8 @@ class Analyst:
                 timestamp=evidence[0]["event"].get("timestamp"), source_ip=evidence[0]["event"].get("source_ip"),
                 actions=["check the event with the account owner"],
             ))
-        return alerts
+        alerts.sort(key=lambda a: -a["final_score"])
+        return alerts[:MAX_RULE_ALERTS]
 
     def _alerts_from_model(self, judged: dict[str, dict], covered: set[str]) -> list[dict]:
         """strange events no rule matched. these are the ones nobody thought of beforehand."""
@@ -263,7 +265,8 @@ class Analyst:
     def _judge_incident(self, incident: dict, alerts: list[dict], judged: dict[str, dict]) -> dict:
         ids = set(map(str, incident.get("finding_ids") or []))
         members = [a for a in alerts if a["finding_id"] in ids]
-        events = {i for a in members for i in a["event_ids"] if i in judged}
+        # a dict and not a set: equally strong reasons keep the same order on every run
+        events = dict.fromkeys(i for a in members for i in a["event_ids"] if i in judged)
         unusual = [i for i in events if judged[i]["ml"]["anomaly_score"] >= AGREES_AT]
         return {
             "incident_id": incident.get("id"),

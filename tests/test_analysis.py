@@ -1,6 +1,10 @@
 import copy
+import os
+import subprocess
+import sys
 
 import pytest
+from conftest import ROOT
 from fastapi.testclient import TestClient
 
 from analysis import Analyst
@@ -67,6 +71,32 @@ def test_old_reports_without_findings_still_work(analyst, demo_report):
     ]}}
     result = analyst.analyze(old)
     assert any(a["title"].lower().startswith("brute force") for a in result["alerts"])
+
+
+def test_a_flood_of_rule_alerts_is_cut_to_the_strongest(analyst):
+    def event(number, command):
+        return {"id": f"e{number}", "event_type": "ProcessExecution", "timestamp": "2026-11-02T10:00:00Z", "hostname": "ws1",
+                "username": f"user{number}", "process_name": "cmd.exe", "command": command}
+
+    events = [event(i, "net user /domain") for i in range(1100)] + [event(2000, "mimikatz sekurlsa::logonpasswords")]
+    alerts = [a for a in analyst.analyze({"attack_timeline": {"events": events}})["alerts"] if a["source"] == "RULE"]
+    assert len(alerts) == 1000 and alerts[0]["entity_name"] == "user2000"
+
+
+def test_reasons_come_in_the_same_order_every_time(tmp_path):
+    # the order of a set depends on a number python picks at every start
+    code = (
+        "import json, sys; sys.path.insert(0, sys.argv[1]); from analysis import Analyst; from unified_engine import UnifiedEngine; "
+        "report = json.load(open(sys.argv[2], encoding='utf-8')); found = Analyst(UnifiedEngine(sys.argv[3])).analyze(report); "
+        "print(json.dumps([i['reasons'] for i in found['incidents']]))"
+    )
+    runs = [
+        subprocess.Popen([sys.executable, "-c", code, ROOT / "drift_detector", ROOT / "tests" / "fixtures" / "demo_report.json", tmp_path / seed],
+                         stdout=subprocess.PIPE, env={**os.environ, "PYTHONHASHSEED": seed})
+        for seed in ("1", "2", "3")
+    ]
+    assert len({run.communicate(timeout=120)[0] for run in runs}) == 1
+    assert all(run.returncode == 0 for run in runs)
 
 
 def test_adapter_trusts_the_outcome_over_the_wording():

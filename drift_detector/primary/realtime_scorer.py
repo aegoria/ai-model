@@ -70,7 +70,8 @@ _SUSPICIOUS = re.compile(
     r"wmic|mshta|rundll32|regsvr32|schtasks|sc\.exe|binpath|net\s+(?:user|group|localgroup)|mimikatz|"
     r"sekurlsa|procdump|lsass|"
     r"/dev/tcp/|/etc/shadow|base64\s+-d|\|\s*(?:ba)?sh\b|\bnc\b|ncat|nmap|masscan|hydra|hashcat|"
-    r"authorized_keys|useradd|adduser|usermod|chmod\s+\+s|history\s+-c|rm\s.*?/var/log|crontab",
+    # the search after an rm ends at the next one, or a line of nothing but "rm rm rm" would take minutes
+    r"authorized_keys|useradd|adduser|usermod|chmod\s+\+s|history\s+-c|rm\s(?:(?!rm\s).)*?/var/log|crontab",
     re.IGNORECASE,
 )
 _ENCODED = re.compile(r"-enc\b|/enc\b|-encodedcommand|base64", re.IGNORECASE)

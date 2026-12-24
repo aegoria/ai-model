@@ -32,6 +32,24 @@ def read_json(path: str | Path):
         return None
 
 
+def append_line(path: str | Path, entry: dict) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def read_lines(path: str | Path) -> list[dict]:
+    if not Path(path).exists():
+        return []
+    entries = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        try:
+            entries.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue    # a crash can leave half a line
+    return entries
+
+
 def mention_pickles(folder: str | Path) -> None:
     """for whoever upgrades and wonders why the model starts from nothing."""
     left = sorted(p.name for p in Path(folder).glob("*.pkl"))
