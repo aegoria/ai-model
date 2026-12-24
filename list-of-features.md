@@ -93,12 +93,12 @@ these are based on mitre att&ck and mostly cover windows events, which the engin
 ## safety and privacy
 
 - nothing leaves your machine, there is no external api and no api key
-- the service listens on localhost only
+- the service only answers this machine, and not the web pages open in its browser. with `AEGORIA_SERVICE_TOKEN` it answers whoever sends the token
 - the dashboard only accepts reports that carry the shared token
 - what the model learned stays in a local folder, and deleting it starts fresh
 
 ## tests
 
-- 42 tests check that normal traffic stays quiet, known attacks stand out, scoring never changes the model by accident, and a poisoned model is caught
+- the tests check that normal traffic stays quiet, known attacks stand out, scoring never changes the model by accident, and a poisoned model is caught
 - they run on python 3.10 and 3.13 on every pull request
 - `tests/make_fixture.py` refreshes the sample report after a change in the engine

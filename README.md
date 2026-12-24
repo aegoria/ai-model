@@ -66,7 +66,8 @@ read from the environment or from `.env` in this folder (the environment takes p
 | `AEGORIA_RUST_URL` | `http://localhost:3000` |
 | `AEGORIA_AI_URL` | `http://localhost:5001` |
 | `AEGORIA_DASHBOARD_URL` | `http://localhost:3001` |
-| `AEGORIA_INGEST_TOKEN` | not set |
+| `AEGORIA_INGEST_TOKEN` | not set. what the dashboard asks for |
+| `AEGORIA_SERVICE_TOKEN` | not set. what this service asks for, and sends to the engine |
 | `AEGORIA_RUST_BIN` | the newest build in `../aegoria-rust/target` |
 | `AEGORIA_AI_STATE` | `drift_detector/`, where the service keeps what it learned |
 
@@ -104,7 +105,11 @@ read from the environment or from `.env` in this folder (the environment takes p
 }
 ```
 
-`source` is `ENGINE` for findings of the rust engine, `RULE` for rules in this repo and `MODEL` for events only the model objected to. sending the same report again gives the same alerts with the same ids, and teaches the model nothing new. reports with more than 20,000 timeline events are rejected with a 413. the service has no login, so keep it on localhost.
+`source` is `ENGINE` for findings of the rust engine, `RULE` for rules in this repo and `MODEL` for events only the model objected to. sending the same report again gives the same alerts with the same ids, and teaches the model nothing new. reports with more than 20,000 timeline events, or over 32 mb, are rejected with a 413.
+
+### who can call it
+
+whoever can send this service reports can teach it what is normal. so out of the box it only answers programs on the same machine, and not web pages open in that machine's browser. to use it from other machines or containers, set `AEGORIA_SERVICE_TOKEN` to a long random value, the same one for the engine, this service and the dashboard. from then on everything but `/health` needs it as `Authorization: Bearer <token>`.
 
 ## using the engine on its own
 

@@ -76,7 +76,8 @@ def test_adapter_trusts_the_outcome_over_the_wording():
 
 
 def test_api(tmp_path, demo_report):
-    with TestClient(create_app(str(tmp_path))) as client:
+    here = {"base_url": "http://localhost", "client": ("127.0.0.1", 40000)}
+    with TestClient(create_app(str(tmp_path), token=""), **here) as client:
         assert client.get("/health").json()["model"] == "learning"
         assert client.post("/analyze", json=demo_report).json()["events_analyzed"] > 200
         assert client.get("/health").json()["model"] == "ready"
@@ -87,5 +88,5 @@ def test_api(tmp_path, demo_report):
         assert client.post("/analyze", json=too_many).status_code == 413
         assert client.post("/analyze", json=[1]).status_code == 422
     # saved on shutdown, so a restart continues where it left off
-    with TestClient(create_app(str(tmp_path))) as client:
+    with TestClient(create_app(str(tmp_path), token=""), **here) as client:
         assert client.get("/health").json()["model"] == "ready"

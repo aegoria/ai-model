@@ -25,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from analysis import MODEL_VERSION, Analyst
+from gate import Gate, check_token
 from rust_adapter import timeline_events
 from unified_engine import UnifiedEngine
 
@@ -44,8 +45,9 @@ class Report(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
-def create_app(state_dir: str | None = None) -> FastAPI:
+def create_app(state_dir: str | None = None, token: str | None = None) -> FastAPI:
     state = state_dir or os.environ.get("AEGORIA_AI_STATE") or HERE
+    token = check_token(os.environ.get("AEGORIA_SERVICE_TOKEN", "").strip() if token is None else token)
     analyst = Analyst(UnifiedEngine(
         health_dir=os.path.join(state, "primary_health"),
         alert_path=os.path.join(state, "alerts.jsonl"),
@@ -59,6 +61,7 @@ def create_app(state_dir: str | None = None) -> FastAPI:
 
     app = FastAPI(title="aegoria ai analysis service", version=MODEL_VERSION, lifespan=lifespan)
     app.state.analyst = analyst
+    app.add_middleware(Gate, token=token)
 
     @app.get("/health")
     def health():
@@ -93,4 +96,8 @@ def create_app(state_dir: str | None = None) -> FastAPI:
     return app
 
 
-app = create_app()
+def __getattr__(name: str):
+    # uvicorn asks for `app`. made only then, so that importing this file does not start a model
+    if name == "app":
+        return create_app()
+    raise AttributeError(name)

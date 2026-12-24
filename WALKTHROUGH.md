@@ -98,7 +98,7 @@ sequenceDiagram
 | `GET /model/status` | what the model has seen, whether learning is frozen |
 | `POST /model/audit` | test the model on the known attacks now |
 
-nothing leaves your machine. there is no outside ai service and no api key.
+nothing leaves your machine. there is no outside ai service and no api key. only programs on the same machine get an answer, or whoever knows `AEGORIA_SERVICE_TOKEN` once that is set.
 
 ## 7. explaining it in one minute
 
@@ -121,7 +121,7 @@ drift_detector/
   primary/                             scorer, rules, alerts
   secondary/poison_detector.py         the self test against known attacks
   report_pdf.py                        the pdf
-tests/                                 42 tests
+tests/                                 start with test_analysis.py
 ```
 
 `drift_detector/pipeline.py` and the files around it are an older, separate model for windows audit logs. the live service does not use it. [ARCHITECTURE.md](drift_detector/ARCHITECTURE.md) explains it.
