@@ -21,6 +21,9 @@ class FakeServices:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         import json
         path = request.url.path
+        # each service gets its own secret and never the other one
+        wanted, unwanted = ("x-aegoria-token", "authorization") if path == "/reports" else ("authorization", "x-aegoria-token")
+        assert wanted in request.headers and unwanted not in request.headers, path
         if path == "/analyze":
             return httpx.Response(200, json=self.analyst.analyze(json.loads(request.content)))
         if path == "/reports":
@@ -48,6 +51,7 @@ def services(monkeypatch, engine, demo_report):
     monkeypatch.setattr(orchestrator.httpx, "Client", lambda: client(transport=httpx.MockTransport(fake)))
     monkeypatch.setattr(orchestrator.time, "sleep", lambda _: None)
     monkeypatch.setenv("AEGORIA_INGEST_TOKEN", "secret")
+    monkeypatch.setenv("AEGORIA_SERVICE_TOKEN", "another secret")
     return fake
 
 
@@ -78,6 +82,24 @@ def test_imports_carry_their_source():
     combined = orchestrator.merge({"report_id": "x", "incidents": []}, {}, "secrepo")
     assert combined["report_name"] == "import secrepo" and combined["source"] == "secrepo"
     assert orchestrator.merge({"incidents": []}, {})["source"] is None
+
+
+def test_without_a_service_token_nothing_is_sent(monkeypatch):
+    monkeypatch.setenv("AEGORIA_SERVICE_TOKEN", " ")
+    assert orchestrator.service_auth() == {}
+
+
+@pytest.mark.parametrize("body, said", [
+    ({"error": "send a token"}, "send a token"),
+    ({"detail": "at most 20000 events"}, "at most 20000 events"),
+    (["surprise"], "status 401"),
+])
+def test_a_refusal_is_passed_on_in_the_services_own_words(body, said):
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(401, json=body))) as client:
+        with pytest.raises(orchestrator.PipelineError, match=f"engine answered: {said}"):
+            orchestrator.scan(client, "http://rust")
+        with pytest.raises(orchestrator.PipelineError, match=f"ai service answered: {said}"):
+            orchestrator.analyze(client, "http://ai", {})
 
 
 def test_engine_down_is_a_clear_error(tmp_path):

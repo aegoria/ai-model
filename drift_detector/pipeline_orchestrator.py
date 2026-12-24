@@ -7,8 +7,10 @@ one run:    rust scan > ai analysis > dashboard > pdf
 log files:  the same for files from elsewhere, which the model does not learn from
 watching:   the same without the pdf, again every time the rust engine sees something new
 
-urls and the ingest token come from flags, the environment or ai-model/.env:
-  AEGORIA_RUST_URL, AEGORIA_AI_URL, AEGORIA_DASHBOARD_URL, AEGORIA_INGEST_TOKEN
+urls and tokens come from flags, the environment or ai-model/.env:
+  AEGORIA_RUST_URL, AEGORIA_AI_URL, AEGORIA_DASHBOARD_URL
+  AEGORIA_SERVICE_TOKEN  what the engine and the ai service ask for, when they were started with one
+  AEGORIA_INGEST_TOKEN   what the dashboard asks for
 """
 
 from __future__ import annotations
@@ -66,6 +68,21 @@ def step(name: str, detail: str = "") -> None:
     print(f"  {name:<12} {detail}", flush=True)
 
 
+def service_auth() -> dict[str, str]:
+    """for the engine and the ai service only. the dashboard has a token of its own."""
+    token = os.environ.get("AEGORIA_SERVICE_TOKEN", "").strip()
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def reason(response: httpx.Response) -> str:
+    """what the service itself says went wrong."""
+    try:
+        body = response.json()
+        return str(body.get("error") or body["detail"])[:300]
+    except (ValueError, KeyError, AttributeError):
+        return f"status {response.status_code}"
+
+
 # ---------------------------------------------------------------------------
 # rust engine
 # ---------------------------------------------------------------------------
@@ -117,11 +134,7 @@ def run_files(paths: list[str], year: int | None = None) -> dict:
 
 def _engine_error(exc: httpx.HTTPError, rust_url: str) -> PipelineError:
     if isinstance(exc, httpx.HTTPStatusError):
-        try:
-            reason = exc.response.json()["error"]
-        except (ValueError, KeyError, TypeError):
-            reason = f"status {exc.response.status_code}"
-        return PipelineError(f"the rust engine answered: {reason}")
+        return PipelineError(f"the rust engine answered: {reason(exc.response)}")
     return PipelineError(f"rust engine not reachable at {rust_url} ({exc.__class__.__name__})")
 
 
@@ -129,8 +142,8 @@ def scan(client: httpx.Client, rust_url: str, skip_scan: bool = False) -> dict:
     """a real report or an error. made up data must never end up in the dashboard by accident."""
     try:
         if not skip_scan:
-            client.post(f"{rust_url}/scan", timeout=120.0).raise_for_status()
-        response = client.get(f"{rust_url}/report", timeout=30.0)
+            client.post(f"{rust_url}/scan", headers=service_auth(), timeout=120.0).raise_for_status()
+        response = client.get(f"{rust_url}/report", headers=service_auth(), timeout=30.0)
         response.raise_for_status()
         return response.json()
     except httpx.HTTPError as exc:
@@ -154,16 +167,16 @@ def load_report_file(path: str) -> dict:
 def analyze(client: httpx.Client, ai_url: str, report: dict, learn: bool = True) -> dict:
     try:
         params = None if learn else {"learn": "false"}
-        response = client.post(f"{ai_url}/analyze", json=report, params=params, timeout=300.0)
+        response = client.post(f"{ai_url}/analyze", json=report, params=params, headers=service_auth(), timeout=300.0)
         response.raise_for_status()
         return response.json()
-    except httpx.TransportError as exc:
+    except httpx.HTTPStatusError as exc:
+        raise PipelineError(f"the ai service answered: {reason(exc.response)}") from exc
+    except httpx.HTTPError as exc:
         raise PipelineError(
             f"ai service not reachable at {ai_url}. start it with: "
             "python -m uvicorn drift_detector.api_server:app --port 5001"
         ) from exc
-    except httpx.HTTPError as exc:
-        raise PipelineError(f"ai analysis failed: {exc}") from exc
 
 
 def merge(rust_report: dict, ai: dict, source: str | None = None) -> dict:
@@ -275,13 +288,14 @@ def watch(rust_url: str, ai_url: str, dashboard_url: str, rounds: int | None = N
         while rounds is None or rounds > 0:
             try:
                 # also restarts the stream when the engine was restarted in between
-                client.post(f"{rust_url}/stream/start", timeout=10.0).raise_for_status()
+                client.post(f"{rust_url}/stream/start", headers=service_auth(), timeout=10.0).raise_for_status()
                 if not waiting:
                     step("watching", f"{rust_url}, stop with ctrl c")
                     waiting = True
                 response = client.get(
                     f"{rust_url}/report",
                     params={"after": version, "wait": LONG_POLL_SECONDS},
+                    headers=service_auth(),
                     timeout=LONG_POLL_SECONDS + 10,
                 )
                 response.raise_for_status()
