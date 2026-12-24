@@ -34,7 +34,7 @@ class LogStore:
             return 0
         if "timestamp" not in events.columns:
             raise ValueError("these events have no timestamp, not one of them could be stored")
-        events = in_order(events).dropna(subset=["timestamp"])
+        events = in_order(events)
         for day, group in events.groupby(events["timestamp"].dt.date):
             path = self._path(day)
             if path.exists():

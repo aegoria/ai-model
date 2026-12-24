@@ -15,6 +15,7 @@ from test_storage import Planted
 
 from baseline_profiler import BaselineProfiler
 from batch_runner import BatchRunner
+from features import build_all_features
 from log_store import LogStore
 from long_term_monitor import LongTermMonitor, find_slow_drift
 from parse_logs import parse_log
@@ -95,6 +96,28 @@ def test_no_pickle_is_opened(runner, week, today, tmp_path):
     assert not BaselineProfiler(str(tmp_path / "profiles")).load()
     runner.run([today])
     assert not (tmp_path / "code_ran").exists()
+
+
+def events_at(*minutes, **fields) -> pd.DataFrame:
+    return pd.DataFrame([{"timestamp": (TODAY + timedelta(minutes=m)).isoformat(), "event_id": 4625, "SubjectUserName": "bob", **fields}
+                         for m in minutes])
+
+
+def test_the_last_hour_is_an_hour():
+    # pandas 3 keeps times in microseconds. counted as nanoseconds, an hour lasted 41 days
+    user = build_all_features(events_at(0, 30, 59, 61, 300))["user"]
+    assert user["user_failed_logon_1h"].tolist() == [1, 2, 3, 3, 1]
+    assert user["user_logon_rate_1h"].tolist() == [1, 2, 3, 3, 1]
+
+
+def test_an_event_without_a_readable_time_is_left_out():
+    events = pd.concat([events_at(0, 5), events_at(0).assign(timestamp="yesterday")])
+    assert [len(table) for table in build_all_features(events).values()] == [2] * 4
+
+
+def test_logs_that_call_the_account_user():
+    events = events_at(0, 1, 2, 3).drop(columns="SubjectUserName").assign(user=["ann", "bob"] * 2)
+    assert build_all_features(events)["user"]["user_failed_logon_1h"].tolist() == [1, 1, 2, 2]
 
 
 def test_a_day_can_come_in_several_files(tmp_path):
