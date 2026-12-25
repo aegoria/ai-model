@@ -20,8 +20,8 @@ jobs:
       matrix:
         python: ["3.10", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
           cache: pip
@@ -32,13 +32,13 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # pillow comes with reportlab. the known problem is in its image math, which nothing here uses, and there
       # was no fixed version on 2026-12-24. take the exception out when there is one
       - run: pipx run pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
   image:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: docker build -t aegoria-ai .
       - run: docker run --rm aegoria-ai python -c "from drift_detector.api_server import app"
