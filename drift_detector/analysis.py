@@ -104,13 +104,13 @@ class Analyst:
             covered: set[str] = set()
             alerts = []
             for finding in findings:
-                alerts.append(self._alert_from_finding(finding, judged))
+                alerts.append(self._alert_from_finding(finding))
                 covered.update(map(str, finding.get("event_ids") or []))
             alerts += self._alerts_from_rules(judged, covered)
             alerts += self._alerts_from_model(judged, covered)
             alerts.sort(key=lambda a: (-SEVERITIES.index(a["severity"].lower()), -a["final_score"], a["timestamp"]))
 
-            incidents = [self._judge_incident(i, alerts, judged) for i in _objects(report.get("incidents"))]
+            incidents = [self._judge_incident(i, alerts) for i in _objects(report.get("incidents"))]
             result = self._verdict(report, alerts, incidents, judged)
             self._maybe_save()
             return result
@@ -154,8 +154,9 @@ class Analyst:
     # alerts
     # ------------------------------------------------------------------
 
-    def _alert_from_finding(self, finding: dict, judged: dict[str, dict]) -> dict:
-        evidence = [judged[str(i)] for i in finding.get("event_ids") or [] if str(i) in judged]
+    def _alert_from_finding(self, finding: dict) -> dict:
+        # a long attack outlives its first events in the engine's report. they were judged when they were new
+        evidence = [self._results[i] for i in map(str, finding.get("event_ids") or []) if i in self._results]
         severity = str(finding.get("severity") or "medium").lower()
         severity = severity if severity in SEVERITIES else "medium"
         users, hosts = finding.get("users") or [], finding.get("hosts") or []
@@ -264,19 +265,19 @@ class Analyst:
     # the bigger picture
     # ------------------------------------------------------------------
 
-    def _judge_incident(self, incident: dict, alerts: list[dict], judged: dict[str, dict]) -> dict:
+    def _judge_incident(self, incident: dict, alerts: list[dict]) -> dict:
         ids = set(map(str, incident.get("finding_ids") or []))
         members = [a for a in alerts if a["finding_id"] in ids]
         # a dict and not a set: equally strong reasons keep the same order on every run
-        events = dict.fromkeys(i for a in members for i in a["event_ids"] if i in judged)
-        unusual = [i for i in events if judged[i]["ml"]["anomaly_score"] >= AGREES_AT]
+        events = dict.fromkeys(i for a in members for i in a["event_ids"])
+        unusual = [i for i in events if self._results[i]["ml"]["anomaly_score"] >= AGREES_AT]
         return {
             "incident_id": incident.get("id"),
             "ai_score": max((a["final_score"] for a in members), default=0.0),
             "model_agrees": bool(unusual),
             "events_checked": len(events),
             "unusual_events": len(unusual),
-            "reasons": _merge_reasons(judged[i]["ml"]["reasons"] for i in (unusual or events)),
+            "reasons": _merge_reasons(self._results[i]["ml"]["reasons"] for i in (unusual or events)),
         }
 
     def _verdict(self, report: dict, alerts: list[dict], incidents: list[dict], judged: dict[str, dict]) -> dict:

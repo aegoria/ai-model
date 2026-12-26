@@ -56,6 +56,16 @@ def test_growing_report_keeps_alert_ids(analyst, demo_report):
     assert before <= {a["alert_id"] for a in analyst.analyze(demo_report)["alerts"]}
 
 
+def test_an_attack_keeps_its_score_after_the_engine_dropped_its_events(analyst, demo_report):
+    later = copy.deepcopy(demo_report)
+    later["attack_timeline"]["events"] = later["attack_timeline"]["events"][-20:]
+    first, second = analyst.analyze(demo_report), analyst.analyze(later)
+    alerts = [{a["alert_id"]: (a["final_score"], a["event_count"], a["reasons"]) for a in r["alerts"] if a["source"] == "ENGINE"}
+              for r in (first, second)]
+    assert alerts[0] == alerts[1]
+    assert first["incidents"] == second["incidents"]
+
+
 @pytest.mark.parametrize("report", [
     {}, {"attack_timeline": None}, {"attack_timeline": {"events": [None, 3, {}]}}, {"findings": ["x"], "incidents": None},
     {"findings": [{"severity": "odd", "event_ids": ["missing"]}]},
