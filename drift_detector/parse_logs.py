@@ -1,186 +1,106 @@
-import Evtx.Evtx as evtx
-import xml.etree.ElementTree as ET
-import pandas as pd
+"""
+parse_logs.py
+-------------
+reads a windows audit log into a table with one row per event. understands .evtx files and json, as
+one object per line, as one array, or inside the "stdout" of a wrapper, which is what
+invoke-atomictest writes.
+
+    python parse_logs.py Security.evtx      writes Security_parsed.csv
+"""
+
+from __future__ import annotations
+
 import json
 import os
+import sys
+import xml.etree.ElementTree as ET
+
+import pandas as pd
+
+NAMES = {
+    "EventID": "event_id", "TimeCreated": "timestamp", "@timestamp": "timestamp", "Hostname": "computer",
+    "Channel": "channel", "Level": "level", "Message": "message", "SourceName": "source_name",
+}
+NS = "{http://schemas.microsoft.com/win/2004/08/events/event}"
 
 
-# ---------------------------------------------------------------------------
-# evtx parser (original)
-# ---------------------------------------------------------------------------
+def parse_log(path: str) -> pd.DataFrame:
+    kind = os.path.splitext(path)[1].lower()
+    if kind == ".evtx":
+        return parse_evtx(path)
+    if kind in (".json", ".ndjson", ".log"):
+        return parse_json(path)
+    raise ValueError(f"cannot read a {kind or 'nameless'} file, only .evtx, .json, .ndjson and .log")
 
-def parse_evtx(filepath):
-    """
-    reads a .evtx file and returns a `DataFrame` of raw event dictionaries.
-    """
-    records = []
-    with evtx.Evtx(filepath) as log:
+
+def parse_evtx(path: str) -> pd.DataFrame:
+    from Evtx.Evtx import Evtx
+
+    events, broken = [], 0
+    with Evtx(path) as log:
         for record in log.records():
             try:
-                xml_str = record.xml()
-                root = ET.fromstring(xml_str)
-
-                ns = "{http://schemas.microsoft.com/win/2004/08/events/event}"
-                system = root.find(f"{ns}System")
-                event_data = root.find(f"{ns}EventData")
-
-                event = {
-                    "event_id":  system.find(f"{ns}EventID").text,
-                    "timestamp": system.find(f"{ns}TimeCreated").attrib.get("SystemTime"),
-                    "computer":  system.find(f"{ns}Computer").text,
-                    "channel":   system.find(f"{ns}Channel").text,
-                    "level":     system.find(f"{ns}Level").text,
-                }
-
-                if event_data is not None:
-                    for data in event_data.findall(f"{ns}Data"):
-                        name = data.attrib.get("Name")
-                        if name:
-                            event[name] = data.text
-
-                records.append(event)
-            except Exception:
-                continue
-
-    return pd.DataFrame(records)
+                events.append(_from_xml(record.xml()))
+            except Exception:   # the library raises whatever it trips over, one bad record is not the end
+                broken += 1
+    if broken:
+        print(f"  {broken} damaged records left out")
+    return pd.DataFrame(events)
 
 
-# ---------------------------------------------------------------------------
-# json / ndjson audit-log parser (new)
-# ---------------------------------------------------------------------------
-
-def parse_json(filepath):
-    """
-    reads a json audit-log file and returns a `DataFrame`.
-
-    supports three common layouts automatically:
-      1. newline-delimited json (ndjson) - one json object per line.
-         e.g. {"`EventID`":4688,...}
-              {"`EventID`":4624,...}
-
-      2. a single json array at the top level.
-         e.g. [{"`EventID`":4688,...}, {"`EventID`":4624,...}]
-
-      3. a wrapper object whose value is an ndjson blob (e.g. invoke-`AtomicTest`
-         output where stdout contains the real log lines).
-         e.g. {"returncode":0,"stdout":"{...}\\r\\n{...}","stderr":""}
-    """
-    with open(filepath, "r", encoding="utf-8") as f:
-        raw = f.read()
-
-    records = _parse_json_content(raw)
-
-    df = pd.DataFrame(records)
-
-    # normalise the most common field names to consistent lowercase aliases
-    # so the rest of the pipeline can rely on them regardless of source format.
-    column_map = {
-        "EventID":     "event_id",
-        "TimeCreated": "timestamp",
-        "@timestamp":  "timestamp",
-        "Hostname":    "computer",
-        "Channel":     "channel",
-        "Level":       "level",
-        "Message":     "message",
-        "SourceName":  "source_name",
+def _from_xml(text: str) -> dict:
+    root = ET.fromstring(text)
+    system = root.find(f"{NS}System")
+    event = {
+        "event_id": system.find(f"{NS}EventID").text,
+        "timestamp": system.find(f"{NS}TimeCreated").attrib.get("SystemTime"),
+        "computer": system.find(f"{NS}Computer").text,
+        "channel": system.find(f"{NS}Channel").text,
+        "level": system.find(f"{NS}Level").text,
     }
-    df = df.rename(columns={k: v for k, v in column_map.items() if k in df.columns})
-
-    # if both `TimeCreated` and @timestamp mapped to "timestamp", keep first non-null
-    if df.columns.duplicated().any():
-        df = df.loc[:, ~df.columns.duplicated()]
-
-    return df
+    for data in root.iterfind(f"{NS}EventData/{NS}Data"):
+        if data.attrib.get("Name"):
+            event[data.attrib["Name"]] = data.text
+    return event
 
 
-def _parse_json_content(raw: str) -> list:
-    """
-    try each supported layout in order and return a list of dicts.
-    """
-    raw = raw.strip()
+def parse_json(path: str) -> pd.DataFrame:
+    with open(path, encoding="utf-8") as f:
+        table = pd.DataFrame(_objects(f.read()))
+    table = table.rename(columns=NAMES)
+    # TimeCreated and @timestamp both became timestamp, the first one stays
+    return table.loc[:, ~table.columns.duplicated()]
 
-    # --- layout 2: single json array ---
-    if raw.startswith("["):
+
+def _objects(text: str) -> list[dict]:
+    text = text.strip()
+    if text.startswith("["):
         try:
-            data = json.loads(raw)
-            if isinstance(data, list):
-                return [r for r in data if isinstance(r, dict)]
+            return [o for o in json.loads(text) if isinstance(o, dict)]
         except json.JSONDecodeError:
-            pass
-
-    # --- layout 1 & 3: line-by-line ---
-    lines = [l for l in raw.splitlines() if l.strip()]
-    records = []
-    malformed = 0
-
-    for line in lines:
-        line = line.strip()
+            pass    # not an array after all, but maybe lines that start with a bracket
+    found, broken = [], 0
+    for line in text.splitlines():
+        if not line.strip():
+            continue
         try:
-            obj = json.loads(line)
+            entry = json.loads(line)
         except json.JSONDecodeError:
-            malformed += 1
+            broken += 1
             continue
+        if isinstance(entry, dict) and "stdout" in entry and entry.keys() <= {"returncode", "stdout", "stderr"}:
+            found += _objects(str(entry["stdout"]))
+        elif isinstance(entry, dict):
+            found.append(entry)
+    if broken:
+        print(f"  {broken} lines are not json and were left out")
+    return found
 
-        if not isinstance(obj, dict):
-            continue
-
-        # layout 3 detection: wrapper object with an ndjson "stdout" field
-        if set(obj.keys()) <= {"returncode", "stdout", "stderr"} and "stdout" in obj:
-            inner_records = _parse_json_content(obj["stdout"])
-            records.extend(inner_records)
-        else:
-            records.append(obj)
-
-    if malformed:
-        print(f"  [warn] Skipped {malformed} malformed line(s)")
-
-    return records
-
-
-# ---------------------------------------------------------------------------
-# unified entry point
-# ---------------------------------------------------------------------------
-
-def parse_log(filepath):
-    """
-    auto-detects the file format (.evtx or .json/.ndjson/.log) and returns
-    a normalised `DataFrame`.
-    """
-    ext = os.path.splitext(filepath)[1].lower()
-    if ext == ".evtx":
-        print(f"  Detected format: Windows Event Log (.evtx)")
-        return parse_evtx(filepath)
-    elif ext in (".json", ".ndjson", ".log"):
-        print(f"  Detected format: JSON audit log ({ext})")
-        return parse_json(filepath)
-    else:
-        raise ValueError(
-            f"Unsupported file extension '{ext}'. "
-            "Expected .evtx, .json, .ndjson, or .log"
-        )
-
-
-# ---------------------------------------------------------------------------
-# run
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    import sys
-
-    # accept a filepath argument or fall back to a sensible default
-    if len(sys.argv) > 1:
-        filepath = sys.argv[1]
-    else:
-        # change these defaults to match your environment
-        filepath = "Security.evtx"
-
-    print(f"Parsing {filepath} ...")
-    df = parse_log(filepath)
-
-    print(f"Parsed {len(df)} events")
-    print(df.head())
-    print("\nColumns found:", df.columns.tolist())
-
-    out_csv = os.path.splitext(filepath)[0] + "_parsed.csv"
-    df.to_csv(out_csv, index=False)
-    print(f"\nSaved to {out_csv}")
+    if len(sys.argv) != 2:
+        sys.exit("usage: python parse_logs.py <Security.evtx or audit.json>")
+    events = parse_log(sys.argv[1])
+    out = os.path.splitext(sys.argv[1])[0] + "_parsed.csv"
+    events.to_csv(out, index=False)
+    print(f"{len(events)} events written to {out}. columns: {', '.join(events.columns)}")

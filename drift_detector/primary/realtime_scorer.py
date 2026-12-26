@@ -22,11 +22,10 @@ was, which the health checks depend on: they score known attacks, and those must
 from __future__ import annotations
 
 import collections
-import os
-import pickle
 import re
-import time
+from collections.abc import Callable
 from datetime import datetime, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -35,13 +34,17 @@ from sklearn.kernel_approximation import Nystroem
 from sklearn.linear_model import SGDOneClassSVM
 from sklearn.preprocessing import StandardScaler
 
-# bump when features or attributes change, so old saved models are rebuilt instead of misread
-STATE_VERSION = 2
+from storage import read_json, write_json
+
+# bump when the features or the saved fields change, so an old file is refused instead of misread
+STATE_VERSION = 3
 
 BUFFER_SIZE = 2_000     # events kept for training
 UPDATE_INTERVAL = 200   # retrain after this many new events
 WARMUP_EVENTS = 50      # no judgement before this many
 BLOCK_SIZE = 100        # events judged together, see score_many
+MAX_NAMES = 20_000      # users, hosts, programs and pairs remembered. made up ones must not fill the memory
+MAX_NAME_LENGTH = 200
 LAYER_WEIGHTS = {"forest": 0.20, "svm": 0.20, "deviation": 0.60}
 
 # name, smallest spread that counts as normal variation. the floor keeps a feature that barely ever
@@ -70,7 +73,8 @@ _SUSPICIOUS = re.compile(
     r"wmic|mshta|rundll32|regsvr32|schtasks|sc\.exe|binpath|net\s+(?:user|group|localgroup)|mimikatz|"
     r"sekurlsa|procdump|lsass|"
     r"/dev/tcp/|/etc/shadow|base64\s+-d|\|\s*(?:ba)?sh\b|\bnc\b|ncat|nmap|masscan|hydra|hashcat|"
-    r"authorized_keys|useradd|adduser|usermod|chmod\s+\+s|history\s+-c|rm\s.*?/var/log|crontab",
+    # the search after an rm ends at the next one, or a line of nothing but "rm rm rm" would take minutes
+    r"authorized_keys|useradd|adduser|usermod|chmod\s+\+s|history\s+-c|rm\s(?:(?!rm\s).)*?/var/log|crontab",
     re.IGNORECASE,
 )
 _ENCODED = re.compile(r"-enc\b|/enc\b|-encodedcommand|base64", re.IGNORECASE)
@@ -115,19 +119,19 @@ class RealtimeScorer:
         nu: float = 0.05,
         random_state: int = 42,
     ):
-        self.version = STATE_VERSION
         self.contamination = contamination
         self.update_interval = update_interval
         self.nu = nu
         self.random_state = random_state
 
-        # set by `ModelHealth` when poisoning is suspected: events are scored but not learned
-        self._frozen = False
-        self._freeze_reason = ""
+        # why the model must not learn, empty while it may. set by `ModelHealth` when it was tampered with
+        self.frozen_because = ""
+        self.events_learned = 0
+        self.after_training: Callable[[], None] = lambda: None
 
         self._buffer: collections.deque = collections.deque(maxlen=buffer_size)
-        self._event_count = 0
         self._since_retrain = 0
+        self._trained_on = np.empty((0, FEATURE_DIM))   # the buffer as it was at the last retrain
 
         self._scaler: StandardScaler | None = None
         self._forest: IsolationForest | None = None
@@ -142,20 +146,23 @@ class RealtimeScorer:
         self._rate_failed: dict[str, collections.deque] = {}
         self._rate_global: collections.deque = collections.deque(maxlen=1_000)
 
-        self._seen_users: set = set()
-        self._seen_hosts: set = set()
-        self._seen_procs: set = set()
-        self._seen_edges: set = set()   # (user, host)
-
-        self._score_times: collections.deque = collections.deque(maxlen=200)
-
-    @property
-    def _if_fitted(self) -> bool:
-        return self._forest is not None
+        # names in the order they were last seen, the values are not used
+        self._seen_users: dict[str, None] = {}
+        self._seen_hosts: dict[str, None] = {}
+        self._seen_procs: dict[str, None] = {}
+        self._seen_edges: dict[tuple[str, str], None] = {}   # user and host
 
     @property
     def ready(self) -> bool:
         return self._forest is not None
+
+    @property
+    def remembered(self) -> int:
+        return len(self._buffer)
+
+    def rows(self) -> np.ndarray:
+        """the events it learns from, as numbers. one row per event, one column per feature."""
+        return np.array(self._buffer).reshape(-1, FEATURE_DIM)
 
     # ------------------------------------------------------------------
     # scoring
@@ -184,7 +191,6 @@ class RealtimeScorer:
         return results
 
     def _score_block(self, events: list[dict], learn: list[bool]) -> list[dict]:
-        started = time.perf_counter()
         rows, flags = [], []
         for event, remember in zip(events, learn):
             # one at a time: the rates of an event depend on the ones before it
@@ -194,7 +200,6 @@ class RealtimeScorer:
             flags.append(novelty)
             if remember:
                 self._update_activity(event, now)
-                self._event_count += 1
         matrix = np.array(rows)
 
         layers = self._score_layers(matrix) if self.ready else None
@@ -213,13 +218,9 @@ class RealtimeScorer:
                 "novelty_flags": flags[i],
             })
 
-        if not self._frozen and any(learn):
+        if not self.frozen_because and any(learn):
             self._learn(matrix[np.array(learn, dtype=bool)])
-        self._score_times.append((time.perf_counter() - started) * 1000 / len(rows))
         return results
-
-    def score_batch(self, events: list[dict]) -> list[dict]:
-        return self.score_many(events)
 
     def _deviations(self, features: np.ndarray) -> np.ndarray:
         # capped, so one extreme feature cannot outweigh everything else
@@ -264,15 +265,17 @@ class RealtimeScorer:
 
     def _learn(self, matrix: np.ndarray) -> None:
         self._buffer.extend(matrix)
+        self.events_learned += len(matrix)
         self._since_retrain += len(matrix)
         if self.ready:
             self._svm.partial_fit(self._kernel.transform(self._scaler.transform(matrix)))
         due = not self.ready or self._since_retrain >= self.update_interval
         if due and len(self._buffer) >= WARMUP_EVENTS:
-            self._retrain()
+            self._train(np.array(self._buffer))
+            self.after_training()
 
-    def _retrain(self) -> None:
-        data = np.array(self._buffer)
+    def _train(self, data: np.ndarray) -> None:
+        """the same rows always give the same models, which is what lets a restart rebuild them."""
         scaler = StandardScaler().fit(data)
         scaled = scaler.transform(data)
         forest = IsolationForest(
@@ -284,6 +287,7 @@ class RealtimeScorer:
         mapped = kernel.transform(scaled)
         svm = SGDOneClassSVM(nu=self.nu, random_state=self.random_state).fit(mapped)
 
+        self._trained_on = data
         self._scaler, self._forest, self._kernel, self._svm = scaler, forest, kernel, svm
         self._typical = np.median(data, axis=0)
         self._spread = np.maximum(data.std(axis=0), _FLOORS)
@@ -300,18 +304,16 @@ class RealtimeScorer:
         user, host, proc = self._who(event)
         self._rate_global.append(ts)
         if user:
-            if user not in self._rate_user and len(self._rate_user) >= 10_000:
-                self._rate_user.pop(next(iter(self._rate_user)))  # made up names must not fill the memory
-            self._rate_user.setdefault(user, collections.deque(maxlen=500)).append(ts)
-            self._seen_users.add(user)
+            _remember(self._rate_user, user, collections.deque(maxlen=500)).append(ts)
+            _remember(self._seen_users, user)
             if _event_id(event) in _FAILED:
-                self._rate_failed.setdefault(user, collections.deque(maxlen=100)).append(ts)
+                _remember(self._rate_failed, user, collections.deque(maxlen=100)).append(ts)
         if host:
-            self._seen_hosts.add(host)
+            _remember(self._seen_hosts, host)
         if proc:
-            self._seen_procs.add(proc)
+            _remember(self._seen_procs, proc)
         if user and host:
-            self._seen_edges.add((user, host))
+            _remember(self._seen_edges, (user, host))
 
     # ------------------------------------------------------------------
     # features
@@ -319,8 +321,8 @@ class RealtimeScorer:
 
     @staticmethod
     def _who(event: dict) -> tuple[str, str, str]:
-        user = str(event.get("SubjectUserName") or event.get("user") or "")
-        return user, str(event.get("computer") or ""), str(event.get("NewProcessName") or "")
+        names = event.get("SubjectUserName") or event.get("user"), event.get("computer"), event.get("NewProcessName")
+        return tuple(str(name or "")[:MAX_NAME_LENGTH] for name in names)
 
     def _extract_features(self, event: dict, now: datetime) -> tuple[np.ndarray, list[str]]:
         event_id = _event_id(event)
@@ -405,35 +407,85 @@ class RealtimeScorer:
     # state
     # ------------------------------------------------------------------
 
-    def performance_stats(self) -> dict:
-        times = list(self._score_times)
-        if not times:
-            return {}
+    def state(self) -> dict:
+        """
+        everything a restart needs, as plain numbers and names. the models themselves are not in it:
+        they are trained again on the rows they were trained on. only the svm moved on after that.
+        """
+        since = min(self._since_retrain, len(self._buffer))
+        rows = [*self._trained_on, *list(self._buffer)[len(self._buffer) - since:]]
         return {
-            "events_scored": self._event_count,
-            "mean_ms": round(float(np.mean(times)), 3),
-            "p95_ms": round(float(np.percentile(times, 95)), 3),
-            "buffer_size": len(self._buffer),
-            "if_fitted": self._if_fitted,
-            "seen_users": len(self._seen_users),
-            "seen_hosts": len(self._seen_hosts),
+            "version": STATE_VERSION,
+            "settings": {
+                "contamination": self.contamination, "update_interval": self.update_interval,
+                "buffer_size": self._buffer.maxlen, "nu": self.nu, "random_state": self.random_state,
+            },
+            "frozen": self.frozen_because,
+            "events": self.events_learned,
+            "trained_on": len(self._trained_on),
+            "rows": [row.tolist() for row in rows],
+            "svm": {"coef": self._svm.coef_.tolist(), "offset": self._svm.offset_.tolist(), "t": float(self._svm.t_)}
+            if self.ready else None,
+            "activity": {
+                "user": {name: list(times) for name, times in self._rate_user.items()},
+                "failed": {name: list(times) for name, times in self._rate_failed.items()},
+                "all": list(self._rate_global),
+            },
+            "seen": {
+                "users": list(self._seen_users), "hosts": list(self._seen_hosts),
+                "programs": list(self._seen_procs), "pairs": [list(pair) for pair in self._seen_edges],
+            },
         }
 
-    def save(self, path: str) -> None:
-        # written aside and swapped in, so a crash never leaves half a model
-        temporary = f"{path}.tmp"
-        with open(temporary, "wb") as f:
-            pickle.dump(self, f)
-        os.replace(temporary, path)
+    @classmethod
+    def from_state(cls, state: dict) -> "RealtimeScorer":
+        if state["version"] != STATE_VERSION:
+            raise ValueError(f"it is a version {state['version']} file, this program writes version {STATE_VERSION}")
+        scorer = cls(**state["settings"])
+        rows, trained_on = np.array(state["rows"], dtype=float).reshape(-1, FEATURE_DIM), state["trained_on"]
+        if not np.isfinite(rows).all() or not 0 <= trained_on <= len(rows):
+            raise ValueError("its rows are not what a model was trained on")
+        if trained_on:
+            scorer._train(rows[:trained_on])
+            coef, offset = np.array(state["svm"]["coef"], dtype=float), np.array(state["svm"]["offset"], dtype=float)
+            if coef.shape != scorer._svm.coef_.shape or offset.shape != (1,):
+                raise ValueError("the svm does not fit the rows it was trained on")
+            scorer._svm.coef_, scorer._svm.offset_, scorer._svm.t_ = coef, offset, state["svm"]["t"]
+        scorer._buffer.extend(rows)
+        scorer._since_retrain = len(rows) - trained_on
+        scorer.events_learned, scorer.frozen_because = state["events"], state["frozen"]
+
+        activity, seen = state["activity"], state["seen"]
+        scorer._rate_user = {name: collections.deque(times, maxlen=500) for name, times in activity["user"].items()}
+        scorer._rate_failed = {name: collections.deque(times, maxlen=100) for name, times in activity["failed"].items()}
+        scorer._rate_global.extend(activity["all"])
+        scorer._seen_users, scorer._seen_hosts = dict.fromkeys(seen["users"]), dict.fromkeys(seen["hosts"])
+        scorer._seen_procs = dict.fromkeys(seen["programs"])
+        scorer._seen_edges = {(user, host): None for user, host in seen["pairs"]}
+        return scorer
+
+    def save(self, path: str | Path) -> None:
+        write_json(path, self.state())
 
     @classmethod
-    def load(cls, path: str) -> "RealtimeScorer":
-        """only load files this program wrote: unpickling runs code from the file."""
-        with open(path, "rb") as f:
-            scorer = pickle.load(f)
-        if not isinstance(scorer, cls) or getattr(scorer, "version", None) != STATE_VERSION:
-            raise ValueError("saved model is from another version")
-        return scorer
+    def load(cls, path: str | Path) -> "RealtimeScorer":
+        """a ValueError says why a file cannot be used."""
+        state = read_json(path)
+        if state is None:
+            raise ValueError(f"there is no {path}")
+        try:
+            return cls.from_state(state)
+        except (KeyError, TypeError, AttributeError) as problem:
+            raise ValueError(f"something is missing in it or has the wrong shape: {problem!r}") from problem
+
+
+def _remember(known: dict, name, value=None):
+    """moves a name to the end, or adds it with this value. when there are too many the longest unseen goes."""
+    value = known.pop(name, value)
+    known[name] = value
+    if len(known) > MAX_NAMES:
+        del known[next(iter(known))]
+    return value
 
 
 def _event_id(event: dict) -> int:

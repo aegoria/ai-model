@@ -1,6 +1,10 @@
 import copy
+import os
+import subprocess
+import sys
 
 import pytest
+from conftest import ROOT
 from fastapi.testclient import TestClient
 
 from analysis import Analyst
@@ -52,6 +56,16 @@ def test_growing_report_keeps_alert_ids(analyst, demo_report):
     assert before <= {a["alert_id"] for a in analyst.analyze(demo_report)["alerts"]}
 
 
+def test_an_attack_keeps_its_score_after_the_engine_dropped_its_events(analyst, demo_report):
+    later = copy.deepcopy(demo_report)
+    later["attack_timeline"]["events"] = later["attack_timeline"]["events"][-20:]
+    first, second = analyst.analyze(demo_report), analyst.analyze(later)
+    alerts = [{a["alert_id"]: (a["final_score"], a["event_count"], a["reasons"]) for a in r["alerts"] if a["source"] == "ENGINE"}
+              for r in (first, second)]
+    assert alerts[0] == alerts[1]
+    assert first["incidents"] == second["incidents"]
+
+
 @pytest.mark.parametrize("report", [
     {}, {"attack_timeline": None}, {"attack_timeline": {"events": [None, 3, {}]}}, {"findings": ["x"], "incidents": None},
     {"findings": [{"severity": "odd", "event_ids": ["missing"]}]},
@@ -69,6 +83,32 @@ def test_old_reports_without_findings_still_work(analyst, demo_report):
     assert any(a["title"].lower().startswith("brute force") for a in result["alerts"])
 
 
+def test_a_flood_of_rule_alerts_is_cut_to_the_strongest(analyst):
+    def event(number, command):
+        return {"id": f"e{number}", "event_type": "ProcessExecution", "timestamp": "2026-11-02T10:00:00Z", "hostname": "ws1",
+                "username": f"user{number}", "process_name": "cmd.exe", "command": command}
+
+    events = [event(i, "net user /domain") for i in range(1100)] + [event(2000, "mimikatz sekurlsa::logonpasswords")]
+    alerts = [a for a in analyst.analyze({"attack_timeline": {"events": events}})["alerts"] if a["source"] == "RULE"]
+    assert len(alerts) == 1000 and alerts[0]["entity_name"] == "user2000"
+
+
+def test_reasons_come_in_the_same_order_every_time(tmp_path):
+    # the order of a set depends on a number python picks at every start
+    code = (
+        "import json, sys; sys.path.insert(0, sys.argv[1]); from analysis import Analyst; from unified_engine import UnifiedEngine; "
+        "report = json.load(open(sys.argv[2], encoding='utf-8')); found = Analyst(UnifiedEngine(sys.argv[3])).analyze(report); "
+        "print(json.dumps([i['reasons'] for i in found['incidents']]))"
+    )
+    runs = [
+        subprocess.Popen([sys.executable, "-c", code, ROOT / "drift_detector", ROOT / "tests" / "fixtures" / "demo_report.json", tmp_path / seed],
+                         stdout=subprocess.PIPE, env={**os.environ, "PYTHONHASHSEED": seed})
+        for seed in ("1", "2", "3")
+    ]
+    assert len({run.communicate(timeout=120)[0] for run in runs}) == 1
+    assert all(run.returncode == 0 for run in runs)
+
+
 def test_adapter_trusts_the_outcome_over_the_wording():
     event = {"event_type": "Authentication", "outcome": "success", "description": "login after failed attempts"}
     assert convert_event(event)["event_id"] == 4624
@@ -76,7 +116,8 @@ def test_adapter_trusts_the_outcome_over_the_wording():
 
 
 def test_api(tmp_path, demo_report):
-    with TestClient(create_app(str(tmp_path))) as client:
+    here = {"base_url": "http://localhost", "client": ("127.0.0.1", 40000)}
+    with TestClient(create_app(str(tmp_path), token=""), **here) as client:
         assert client.get("/health").json()["model"] == "learning"
         assert client.post("/analyze", json=demo_report).json()["events_analyzed"] > 200
         assert client.get("/health").json()["model"] == "ready"
@@ -87,5 +128,5 @@ def test_api(tmp_path, demo_report):
         assert client.post("/analyze", json=too_many).status_code == 413
         assert client.post("/analyze", json=[1]).status_code == 422
     # saved on shutdown, so a restart continues where it left off
-    with TestClient(create_app(str(tmp_path))) as client:
+    with TestClient(create_app(str(tmp_path), token=""), **here) as client:
         assert client.get("/health").json()["model"] == "ready"

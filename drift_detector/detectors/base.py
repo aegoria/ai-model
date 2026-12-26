@@ -1,81 +1,51 @@
-"""
-detectors/base.py
------------------
-abstract base class all sub-detectors inherit from.
-each detector:
-  - trains an unsupervised model on a baseline window
-  - scores new events, returning a 0-1 anomaly score
-  - can be serialised / deserialised with pickle
-"""
+"""what the four detectors share: fitting on normal events, scoring new ones, saving and loading."""
+
+from __future__ import annotations
 
 import abc
-import pickle
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from storage import read_json, write_json
+
 
 class BaseDetector(abc.ABC):
-    """
-    interface contract for every behavioral drift sub-detector.
+    name: str
+    COLUMNS: list[str]      # the features it looks at
 
-    subclasses must implement:
-        fit(features: `pd.DataFrame`) -> self
-        score(features: `pd.DataFrame`) -> np.ndarray   (values in [0, 1])
-    """
-
-    def __init__(self, name: str):
-        self.name    = name
-        self._fitted = False
-
-    # ------------------------------------------------------------------
-    # required overrides
-    # ------------------------------------------------------------------
+    def __init__(self):
+        self._rows: pd.DataFrame | None = None      # what it was fitted on
 
     @abc.abstractmethod
+    def _fit(self, features: pd.DataFrame) -> None: ...
+
+    @abc.abstractmethod
+    def _strangeness(self, features: pd.DataFrame) -> np.ndarray:
+        """a number per event, on any scale. higher is stranger."""
+
     def fit(self, features: pd.DataFrame) -> "BaseDetector":
-        """train on a baseline (assumed-normal) feature `DataFrame`."""
+        self._rows = features[[c for c in self.COLUMNS if c in features.columns]].reset_index(drop=True)
+        self._fit(self._rows)
+        print(f"  {self.name}: fitted on {len(self._rows)} events")
+        return self
 
-    @abc.abstractmethod
     def score(self, features: pd.DataFrame) -> np.ndarray:
-        """
-        return a float array of shape (len(features),) with values in [0, 1].
-        0 = perfectly normal,  1 = maximally anomalous.
-        """
+        """0 to 1, relative to the events scored together: the strangest of them always gets a 1."""
+        if self._rows is None:
+            raise RuntimeError("call fit() before score()")
+        raw = self._strangeness(features)
+        low, high = raw.min(), raw.max()
+        return np.zeros(len(raw)) if high == low else (raw - low) / (high - low)
 
-    # ------------------------------------------------------------------
-    # shared helpers
-    # ------------------------------------------------------------------
-
-    def fit_score(self, features: pd.DataFrame) -> np.ndarray:
-        """fit and immediately score the same data (for baseline analysis)."""
-        self.fit(features)
-        return self.score(features)
-
-    @staticmethod
-    def _normalise_scores(raw: np.ndarray) -> np.ndarray:
-        """
-        min-max normalise raw scores to [0, 1].
-        handles edge case where all scores are identical.
-        """
-        lo, hi = raw.min(), raw.max()
-        if hi == lo:
-            return np.zeros_like(raw, dtype=float)
-        return (raw - lo) / (hi - lo)
+    def _numbers(self, features: pd.DataFrame) -> np.ndarray:
+        columns = [c for c in self.COLUMNS if c in features.columns and c != "CommandLine"]
+        return features[columns].fillna(0).values.astype(float)
 
     def save(self, path: str) -> None:
-        with open(path, "wb") as f:
-            pickle.dump(self, f)
-        print(f"  Saved {self.name} → {path}")
+        """the rows it was fitted on. fitting on them again gives the same detector."""
+        write_json(path, {"columns": list(self._rows.columns), "rows": self._rows.values.tolist()})
 
-    @classmethod
-    def load(cls, path: str) -> "BaseDetector":
-        with open(path, "rb") as f:
-            obj = pickle.load(f)
-        print(f"  Loaded {obj.name} from {path}")
-        return obj
-
-    def __repr__(self) -> str:
-        status = "fitted" if self._fitted else "unfitted"
-        return f"<{self.__class__.__name__} name={self.name!r} {status}>"
+    def load(self, path: str) -> None:
+        saved = read_json(path)
+        self.fit(pd.DataFrame(saved["rows"], columns=saved["columns"]))

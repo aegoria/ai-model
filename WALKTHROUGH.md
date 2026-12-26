@@ -54,7 +54,7 @@ flowchart LR
 4. **the scores are combined** into one, with **reasons** a person can read, like "suspicious words" or "new user on this host". (`fusion.py`, `analysis.py`)
 5. **each incident gets an opinion**: does the model agree with the rules, and how many of its events looked unusual.
 
-## 4. it cannot be taught that an attack is normal
+## 4. how it is kept from learning attacks
 
 a model that keeps learning can be attacked: feed it crafted events slowly, until the attack looks normal. so:
 
@@ -62,7 +62,9 @@ a model that keeps learning can be attacked: feed it crafted events slowly, unti
 | :-- | :-- |
 | never learn from attacks | events that are proof of a finding, or that a rule objects to, are judged but never learned |
 | never learn from imports | logs from other machines (`--logs`) are only judged, so a strange server cannot change what is normal here |
-| test itself | the model is regularly tested on 15 known attacks. if it stops recognizing them, learning stops (`secondary/poison_detector.py`) |
+| test itself | after every training the model has to recognize 15 known attacks (`primary/model_health.py`). a weekly audit also looks at how that changes over days (`secondary/poison_detector.py`) |
+| go back | when its last 20 results are too low together, it stops learning for a week and an older copy takes its place |
+| keep no code on disk | what it learned is saved as plain numbers in json, so nobody can plant code in the saved model (`storage.py`) |
 
 ## 5. the pipeline script
 
@@ -95,17 +97,17 @@ sequenceDiagram
 | :-- | :-- |
 | `GET /health` | version, and whether the model is ready or still learning |
 | `POST /analyze` | takes a rust report, returns the analysis. `?learn=false` for imports |
-| `GET /model/status` | what the model has seen, whether learning is frozen |
-| `POST /model/audit` | test the model on the known attacks now |
+| `GET /model/status` | what the model has seen, how its last tests went, whether it is stopped |
+| `POST /model/audit` | run the weekly audit of the model now |
 
-nothing leaves your machine. there is no outside ai service and no api key.
+nothing leaves your machine. there is no outside ai service and no api key. only programs on the same machine get an answer, or whoever knows `AEGORIA_SERVICE_TOKEN` once that is set.
 
 ## 7. explaining it in one minute
 
 1. the engine finds what it was told to look for. this part finds what is different.
 2. every event becomes a row of numbers, and three different models score it.
 3. the score always comes with reasons, so a person can check it.
-4. it learns as it goes, but never from attacks, and it tests itself so it cannot be pushed off course.
+4. it learns as it goes, but not from what the engine or a rule calls an attack. and it keeps testing itself, so that being pushed off course gets noticed.
 5. the pipeline script is the glue: engine, model, dashboard, pdf.
 
 ## 8. files worth knowing
@@ -118,10 +120,10 @@ drift_detector/
   analysis.py                          joins the engine's findings with the models' view
   rust_adapter.py, features.py         events to 29 numbers
   unified_engine.py                    the models together
-  primary/                             scorer, rules, alerts
-  secondary/poison_detector.py         the self test against known attacks
+  primary/                             scorer, self test, rules, alerts
+  secondary/poison_detector.py         was the model tampered with?
   report_pdf.py                        the pdf
-tests/                                 42 tests
+tests/                                 start with test_analysis.py
 ```
 
 `drift_detector/pipeline.py` and the files around it are an older, separate model for windows audit logs. the live service does not use it. [ARCHITECTURE.md](drift_detector/ARCHITECTURE.md) explains it.

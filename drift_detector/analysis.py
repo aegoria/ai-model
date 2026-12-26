@@ -27,12 +27,13 @@ from datetime import datetime, timezone
 from rust_adapter import convert_event, timeline_events
 from unified_engine import UnifiedEngine
 
-MODEL_VERSION = "2.0.0"
+MODEL_VERSION = "3.0.0"
 # normal traffic scores around 0.1, so this is already far out. raising an alert on the model's word
 # alone takes more (`ml_threshold`), backing up a rule does not
 AGREES_AT = 0.5
 MAX_REMEMBERED = 60_000     # events whose result is kept
-MAX_UNUSUAL_ALERTS = 100    # alerts raised by the model alone, per report
+MAX_RULE_ALERTS = 1_000     # alerts from this repo's rules, per report. the dashboard takes 5,000 in all,
+MAX_UNUSUAL_ALERTS = 100    # and the engine sends at most 2,000 findings. this many from the model alone
 SAVE_EVERY_SECONDS = 30
 
 NAMESPACE = uuid.UUID("5f0c3a52-9d0e-4a53-8f5e-0d6c1f1b7a10")
@@ -103,13 +104,13 @@ class Analyst:
             covered: set[str] = set()
             alerts = []
             for finding in findings:
-                alerts.append(self._alert_from_finding(finding, judged))
+                alerts.append(self._alert_from_finding(finding))
                 covered.update(map(str, finding.get("event_ids") or []))
             alerts += self._alerts_from_rules(judged, covered)
             alerts += self._alerts_from_model(judged, covered)
             alerts.sort(key=lambda a: (-SEVERITIES.index(a["severity"].lower()), -a["final_score"], a["timestamp"]))
 
-            incidents = [self._judge_incident(i, alerts, judged) for i in _objects(report.get("incidents"))]
+            incidents = [self._judge_incident(i, alerts) for i in _objects(report.get("incidents"))]
             result = self._verdict(report, alerts, incidents, judged)
             self._maybe_save()
             return result
@@ -131,6 +132,8 @@ class Analyst:
             for key, rule in zip(fresh, rules)
         ]
         scores = self.engine.scorer.score_many(converted, learn)
+        if learning:
+            self.engine.health.record_scores([s["anomaly_score"] for s in scores])
         if self.engine.scorer.ready and any(s["warming_up"] for s in scores):
             # the first events came before the model knew anything. now it can judge them too
             early = [i for i, s in enumerate(scores) if s["warming_up"]]
@@ -151,8 +154,9 @@ class Analyst:
     # alerts
     # ------------------------------------------------------------------
 
-    def _alert_from_finding(self, finding: dict, judged: dict[str, dict]) -> dict:
-        evidence = [judged[str(i)] for i in finding.get("event_ids") or [] if str(i) in judged]
+    def _alert_from_finding(self, finding: dict) -> dict:
+        # a long attack outlives its first events in the engine's report. they were judged when they were new
+        evidence = [self._results[i] for i in map(str, finding.get("event_ids") or []) if i in self._results]
         severity = str(finding.get("severity") or "medium").lower()
         severity = severity if severity in SEVERITIES else "medium"
         users, hosts = finding.get("users") or [], finding.get("hosts") or []
@@ -195,7 +199,8 @@ class Analyst:
                 timestamp=evidence[0]["event"].get("timestamp"), source_ip=evidence[0]["event"].get("source_ip"),
                 actions=["check the event with the account owner"],
             ))
-        return alerts
+        alerts.sort(key=lambda a: -a["final_score"])
+        return alerts[:MAX_RULE_ALERTS]
 
     def _alerts_from_model(self, judged: dict[str, dict], covered: set[str]) -> list[dict]:
         """strange events no rule matched. these are the ones nobody thought of beforehand."""
@@ -260,18 +265,19 @@ class Analyst:
     # the bigger picture
     # ------------------------------------------------------------------
 
-    def _judge_incident(self, incident: dict, alerts: list[dict], judged: dict[str, dict]) -> dict:
+    def _judge_incident(self, incident: dict, alerts: list[dict]) -> dict:
         ids = set(map(str, incident.get("finding_ids") or []))
         members = [a for a in alerts if a["finding_id"] in ids]
-        events = {i for a in members for i in a["event_ids"] if i in judged}
-        unusual = [i for i in events if judged[i]["ml"]["anomaly_score"] >= AGREES_AT]
+        # a dict and not a set: equally strong reasons keep the same order on every run
+        events = dict.fromkeys(i for a in members for i in a["event_ids"])
+        unusual = [i for i in events if self._results[i]["ml"]["anomaly_score"] >= AGREES_AT]
         return {
             "incident_id": incident.get("id"),
             "ai_score": max((a["final_score"] for a in members), default=0.0),
             "model_agrees": bool(unusual),
             "events_checked": len(events),
             "unusual_events": len(unusual),
-            "reasons": _merge_reasons(judged[i]["ml"]["reasons"] for i in (unusual or events)),
+            "reasons": _merge_reasons(self._results[i]["ml"]["reasons"] for i in (unusual or events)),
         }
 
     def _verdict(self, report: dict, alerts: list[dict], incidents: list[dict], judged: dict[str, dict]) -> dict:
@@ -329,31 +335,22 @@ class Analyst:
     # ------------------------------------------------------------------
 
     def status(self) -> dict:
-        return {**self.engine.model_status(), "model_version": MODEL_VERSION}
+        return {**self.engine.health.status(), "model_version": MODEL_VERSION}
 
     def audit(self) -> dict:
-        """check the model for tampering now, instead of waiting for the weekly run."""
+        """was the model tampered with? runs once a week by itself, this is for right now."""
         with self._lock:
-            self.engine.health.daily_check()
-            result = self.engine.run_weekly()
-            self.save()
-            return result
+            return self.engine.run_weekly()
 
     def _maybe_save(self) -> None:
-        # the first time the model can judge anything, its self test should not wait
-        if self._untested() or (self._unsaved and time.monotonic() - self._saved_at >= SAVE_EVERY_SECONDS):
+        if self._unsaved and time.monotonic() - self._saved_at >= SAVE_EVERY_SECONDS:
             self.save()
-
-    def _untested(self) -> bool:
-        today = datetime.now(timezone.utc).date().isoformat()
-        ledger = self.engine.health.get_canary_ledger(1)
-        return self.engine.scorer.ready and not any(e.get("date") == today for e in ledger)
+            if self.engine.poison_detector.due():
+                self.engine.run_weekly()
 
     def save(self) -> None:
-        self.engine._save_scorer(self.engine.health.health_dir)
+        self.engine.health.save()
         self._unsaved, self._saved_at = 0, time.monotonic()
-        if self._untested():
-            self.engine.health.daily_check()
 
 
 def _merge_reasons(lists, limit: int = 4) -> list[dict]:

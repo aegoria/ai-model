@@ -1,9 +1,11 @@
-import pickle
+import copy
+import json
 
 import numpy as np
 import pytest
 from conftest import normal_events
 
+from primary import realtime_scorer
 from primary.model_health import CANARY_EVENTS, ModelHealth
 from primary.realtime_scorer import RealtimeScorer
 
@@ -38,18 +40,14 @@ def test_a_new_colleague_is_not_an_attack(scorer):
 
 
 def test_scoring_without_learning_changes_nothing(scorer):
-    times = scorer._score_times
-    scorer._score_times = None
-    before = pickle.dumps(scorer)
-    scorer._score_times = times
+    before = scorer.state()
     for event in CANARY_EVENTS:
         scorer.score_event(event, learn=False)
-    scorer._score_times = None
-    assert pickle.dumps(scorer) == before
+    assert scorer.state() == before
 
 
 def test_block_and_single_scoring_agree(scorer):
-    other = pickle.loads(pickle.dumps(scorer))
+    other = copy.deepcopy(scorer)
     events = normal_events(40, seed=9)
     one_by_one = [scorer.score_event(e, learn=False)["anomaly_score"] for e in events]
     together = [r["anomaly_score"] for r in other.score_many(events, [False] * len(events))]
@@ -66,24 +64,48 @@ def test_broken_fields_do_not_crash(scorer):
         assert 0 <= scorer.score_event(event)["anomaly_score"] <= 1
 
 
-def test_saved_model_survives_a_restart(scorer, tmp_path):
-    path = str(tmp_path / "model.pkl")
-    scorer.save(path)
-    event = CANARY_EVENTS[0]
-    assert RealtimeScorer.load(path).score_event(event, learn=False)["anomaly_score"] == \
-        scorer.score_event(event, learn=False)["anomaly_score"]
+@pytest.mark.parametrize("learned", [30, 130, 1230])
+def test_a_restart_changes_no_score(tmp_path, learned):
+    running = RealtimeScorer()
+    running.score_many(normal_events(learned, seed=2))
+    path = str(tmp_path / "model.json")
+    running.save(path)
+    restarted = RealtimeScorer.load(path)
+    # not only the next score: whatever both learn from here on has to have the same effect
+    for count in (1, 70, 250):
+        more = normal_events(count, seed=count) + CANARY_EVENTS
+        assert restarted.score_many(more) == running.score_many(more)
+    assert restarted.state() == running.state()
 
 
-def test_model_of_another_version_is_refused(scorer, tmp_path):
-    scorer.version = 1
-    path = str(tmp_path / "model.pkl")
-    scorer.save(path)
+@pytest.mark.parametrize("damage", [
+    {"version": 2}, {"rows": [[1.0, 2.0]]}, {"rows": None}, {"svm": None}, {"trained_on": 10**9}, {"activity": {}},
+    {"settings": {"surprise": 1}}, {"rows": [[float("nan")] * 29] * 60, "trained_on": 60},
+])
+def test_a_damaged_file_is_refused(scorer, tmp_path, damage):
+    path = tmp_path / "model.json"
+    path.write_text(json.dumps({**scorer.state(), **damage}))
     with pytest.raises(ValueError):
-        RealtimeScorer.load(path)
+        RealtimeScorer.load(str(path))
 
 
 def test_freeze_survives_a_restart(scorer, tmp_path):
-    ModelHealth(scorer, health_dir=str(tmp_path)).freeze("test")
-    path = str(tmp_path / "model.pkl")
-    scorer.save(path)
-    assert ModelHealth(RealtimeScorer.load(path), health_dir=str(tmp_path)).is_frozen
+    health = ModelHealth(scorer, tmp_path)
+    health.freeze("test")
+    health.save()
+    again = ModelHealth(RealtimeScorer(), tmp_path)
+    assert again.is_frozen and again.status()["freeze_reason"] == "test"
+
+
+def test_made_up_names_do_not_fill_the_memory(monkeypatch, scorer):
+    monkeypatch.setattr(realtime_scorer, "MAX_NAMES", 200)
+    alice = {"event_id": 4624, "SubjectUserName": "alice", "computer": "web", "NewProcessName": "sshd"}
+    for n in range(500):
+        made_up = {"event_id": 4625, "SubjectUserName": f"user{n}" + "x" * 5_000, "computer": f"host{n}", "NewProcessName": f"p{n}"}
+        scorer.score_many([{**e, "timestamp": f"2026-12-08T10:{n // 60:02}:{n % 60:02}Z"} for e in (made_up, alice)])
+    state = scorer.state()
+    kept = [*state["seen"].values(), state["activity"]["user"], state["activity"]["failed"]]
+    assert all(len(names) <= 200 for names in kept)
+    assert max(len(name) for name in state["seen"]["users"]) <= 200
+    # whoever is really here is not pushed out by them
+    assert not scorer.score_event({**alice, "timestamp": "2026-12-08T10:30:00Z"})["novelty_flags"]

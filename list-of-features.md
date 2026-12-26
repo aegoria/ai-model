@@ -58,9 +58,10 @@ these are based on mitre att&ck and mostly cover windows events, which the engin
 
 - an online model can be pushed off course by feeding it crafted events until they look normal
 - so evidence of findings, and anything a rule objects to, is judged but never learned from
-- the model is tested on 15 known attacks, and if it stops recognizing them, learning is frozen
-- a frozen model keeps scoring but stops learning, and unfreezes when an audit passes again
-- `POST /model/audit` runs that check whenever you want
+- the model is tested on 15 known attacks after every training. when the last 20 results are too low together it stops learning and goes back to an older copy
+- a weekly audit also compares days and weeks, and the model with a copy from its first good day, and says when that is worth a look
+- a stopped model keeps scoring, and learns again a week later
+- `POST /model/audit` runs that audit whenever you want
 - logs imported from other machines are analyzed but never learned from
 
 ## the pipeline
@@ -80,7 +81,7 @@ these are based on mitre att&ck and mostly cover windows events, which the engin
 
 - `GET /health` says whether the model is ready or still learning
 - `POST /analyze` takes a report from the engine and returns the analysis
-- `GET /model/status` shows what the model has seen, whether it is frozen, and recent audits
+- `GET /model/status` shows what the model has seen, how its last tests went, whether it is stopped, and recent audits
 - `POST /model/audit` checks the model for tampering now
 - sending the same report twice gives the same alerts with the same ids, and teaches the model nothing new
 - very large reports are refused instead of slowing everything down
@@ -88,17 +89,20 @@ these are based on mitre att&ck and mostly cover windows events, which the engin
 ## offline tools
 
 - `unified_engine.py` runs daily and weekly checks, lists alerts by severity and shows the status, without the api
-- a separate drift model built from four smaller detectors analyzes windows audit logs offline, through `batch_runner.py` and `baseline_profiler.py`
+- a separate drift model built from four smaller detectors analyzes windows audit logs offline
+  - `batch_runner.py` stores logs by day and scores each day against the ones before it
+  - `baseline_profiler.py` and `long_term_monitor.py` find accounts whose habits change slowly
 
 ## safety and privacy
 
 - nothing leaves your machine, there is no external api and no api key
-- the service listens on localhost only
+- the service only answers this machine, and not the web pages open in its browser. with `AEGORIA_SERVICE_TOKEN` it answers whoever sends the token
 - the dashboard only accepts reports that carry the shared token
 - what the model learned stays in a local folder, and deleting it starts fresh
+- it is kept as plain numbers in json. nothing in that folder can run code when the service opens it
 
 ## tests
 
-- 42 tests check that normal traffic stays quiet, known attacks stand out, scoring never changes the model by accident, and a poisoned model is caught
+- the tests check that normal traffic stays quiet, known attacks stand out, scoring never changes the model by accident, and a poisoned model is caught
 - they run on python 3.10 and 3.13 on every pull request
 - `tests/make_fixture.py` refreshes the sample report after a change in the engine

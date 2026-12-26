@@ -12,7 +12,7 @@ new here? [WALKTHROUGH.md](WALKTHROUGH.md) explains it step by step, starting wi
 
 **rules.** 20 mitre att&ck based rules, mostly for windows events. they catch what the engine, which reads linux logs, has no rule for.
 
-**it doesn't learn from attacks.** an online model can be pushed off course by feeding it crafted events until they look normal. evidence of findings and everything a rule objects to is judged but never learned. as a second line of defence the model is regularly tested on 15 known attacks, and if it stops recognizing them, learning is frozen.
+**it doesn't learn from attacks.** an online model can be pushed off course by feeding it crafted events until they look normal. evidence of findings and everything a rule objects to is judged but never learned. as a second line of defence the model has to recognize 15 known attacks after every training, and when its last 20 results are too low together it stops learning and goes back to an older copy of itself. that noticed it every time we mixed those 15 into what it learned, from one event in twenty on. a slower teacher, or one with other attacks, can stay unnoticed. [the numbers](drift_detector/ARCHITECTURE.md#can-the-live-model-be-taught).
 
 **the pipeline script.** `run_aegoria_demo.py` connects the three services, once or continuously.
 
@@ -66,7 +66,8 @@ read from the environment or from `.env` in this folder (the environment takes p
 | `AEGORIA_RUST_URL` | `http://localhost:3000` |
 | `AEGORIA_AI_URL` | `http://localhost:5001` |
 | `AEGORIA_DASHBOARD_URL` | `http://localhost:3001` |
-| `AEGORIA_INGEST_TOKEN` | not set |
+| `AEGORIA_INGEST_TOKEN` | not set. what the dashboard asks for |
+| `AEGORIA_SERVICE_TOKEN` | not set. what this service asks for, and sends to the engine |
 | `AEGORIA_RUST_BIN` | the newest build in `../aegoria-rust/target` |
 | `AEGORIA_AI_STATE` | `drift_detector/`, where the service keeps what it learned |
 
@@ -76,7 +77,7 @@ read from the environment or from `.env` in this folder (the environment takes p
 | :-- | :-- |
 | `GET /health` | version, and whether the model is `ready` or still `learning` |
 | `POST /analyze` | takes a rust report, returns the analysis |
-| `GET /model/status` | what the model has seen, whether it is frozen, recent audits |
+| `GET /model/status` | what the model has seen, how its last tests went, whether it is stopped, recent audits |
 | `POST /model/audit` | check the model for tampering now |
 
 `POST /analyze` returns, shortened:
@@ -104,7 +105,11 @@ read from the environment or from `.env` in this folder (the environment takes p
 }
 ```
 
-`source` is `ENGINE` for findings of the rust engine, `RULE` for rules in this repo and `MODEL` for events only the model objected to. sending the same report again gives the same alerts with the same ids, and teaches the model nothing new. reports with more than 20,000 timeline events are rejected with a 413. the service has no login, so keep it on localhost.
+`source` is `ENGINE` for findings of the rust engine, `RULE` for rules in this repo and `MODEL` for events only the model objected to. sending the same report again gives the same alerts with the same ids, and teaches the model nothing new. reports with more than 20,000 timeline events, or over 32 mb, are rejected with a 413.
+
+### who can call it
+
+whoever can send this service reports can teach it what is normal. so out of the box it only answers programs on the same machine, and not web pages open in that machine's browser. to use it from other machines or containers, set `AEGORIA_SERVICE_TOKEN` to a long random value, the same one for the engine, this service and the dashboard. from then on everything but `/health` needs it as `Authorization: Bearer <token>`.
 
 ## using the engine on its own
 
@@ -117,9 +122,18 @@ python drift_detector/unified_engine.py --status
 
 ## model state
 
-the service keeps what it has learned in `drift_detector/primary_health/`, or under `AEGORIA_AI_STATE`. it is created on the first run and not committed. to start fresh, stop the service and delete that folder. a frozen model keeps scoring but stops learning. it unfreezes when an audit passes, so if it was frozen for good reason, deleting the state is the way out.
+the service keeps what it has learned in `drift_detector/primary_health/`, or under `AEGORIA_AI_STATE`. it is created on the first run and not committed. to start fresh, stop the service and delete that folder.
 
-the model files are python pickles, which can run code when opened. only use ones this service wrote itself.
+| file | what is in it |
+| :-- | :-- |
+| `live_model.json` | the rows of numbers the models were trained on, not the models. they are trained again when the service starts, which takes less than a second and gives the same scores to the last digit |
+| `snapshot_*.json` | up to four older copies, one a week, only taken when the model has just passed its test |
+| `reference_model.json` | a copy from its first good day, for the audit to compare with |
+| `poison_audit_log.jsonl` | the results of the audits. `GET /model/status` shows the last five |
+
+a model that was stopped keeps scoring, and learns again at the next audit, a week later. if there was no older copy to go back to it stays stopped, and deleting the folder is the way out.
+
+**coming from an earlier version:** it kept python pickles (`*.pkl`), and opening one of those runs whatever code is in it. they are never opened any more. the service says so when it finds some, and the model learns again: it judges nothing until it has seen 50 events, and rules and findings work meanwhile. the old files are left where they are, delete them when you like.
 
 ## tests
 
@@ -139,12 +153,13 @@ they check, among other things, that normal traffic stays quiet, known attacks s
 | `drift_detector/api_server.py` | the fastapi service |
 | `drift_detector/analysis.py` | combines the engine's findings with the models' view |
 | `drift_detector/rust_adapter.py` | converts rust events into model input |
-| `drift_detector/unified_engine.py` | ties the primary and secondary models together |
-| `drift_detector/primary/` | scorer, rule engine, alert handling |
-| `drift_detector/secondary/poison_detector.py` | the weekly integrity check |
+| `drift_detector/unified_engine.py` | the model, the rules and the alerts together, also for use on log files |
+| `drift_detector/storage.py` | what is kept on disk |
+| `drift_detector/primary/` | the scorer, its self test, the rules, the alerts |
+| `drift_detector/secondary/poison_detector.py` | the audit: was the model tampered with? |
 | `drift_detector/report_pdf.py` | pdf output |
 
-`drift_detector/pipeline.py` is a separate drift model built from four smaller detectors, used by `batch_runner.py` and `baseline_profiler.py` for offline analysis of windows audit logs. the live service doesn't use it. [architecture.md](drift_detector/ARCHITECTURE.md) describes how it works.
+`drift_detector/pipeline.py` is a separate drift model built from four smaller detectors, for windows audit logs on disk. `batch_runner.py` scores a day against the ones before it, `long_term_monitor.py` finds accounts that change slowly. the live service doesn't use any of it. [architecture.md](drift_detector/ARCHITECTURE.md) describes how it works and how to run it.
 
 ## limitations
 

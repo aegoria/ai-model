@@ -1,54 +1,39 @@
 """
 primary/model_health.py
 -----------------------
-exposes the primary model's internal state for weekly inspection by the
-secondary model's poison detector, and implements the control interface
-that allows the secondary to freeze or roll back the primary.
+looks after the live model: keeps it on disk together with a few older copies, and tests it.
 
-why this exists
----------------
-the primary model (`RealtimeScorer`) learns continuously - every n events
-it retrains its isolation forest on a rolling buffer.  this is its power,
-but also its vulnerability: if an attacker can control what goes into the
-buffer, they can slowly teach the model that malicious behaviour is normal.
+a model that learns can be taught. whoever decides what it sees can feed it attacks a little at a
+time, until they look normal. so after every training it has to recognize 15 known attacks. they are
+only ever scored, never learned: teaching the model its own test would make it blind to exactly these.
 
-`ModelHealth` solves this by:
-  1. maintaining a weekly snapshot of the model checkpoint before it adapts
-  2. recording canary scores - how the primary scores a fixed set of synthetic
-     "known-bad" events every day.  a drop in canary scores = desensitisation.
-  3. recording a score ledger - daily distribution of scores assigned to all
-     real events, so the secondary can detect leftward drift (suppression).
-  4. exposing a freeze control - secondary can stop online updates if poisoning
-     is detected, preventing further corruption while investigation occurs.
-  5. exposing a rollback control - secondary can restore a prior clean snapshot.
-
-canary events
--------------
-these are 25 synthetic events representing clear attack patterns:
-  - mimikatz-style command lines
-  - powershell encoded payloads
-  - audit log clears
-  - off-hours privilege escalation bursts
-  - service binary path modifications
-
-on a healthy model normal traffic stays near 0.1 and the canaries average about 0.65, so there is
-room to notice a decline long before an attack would look normal. the canaries are only ever
-scored, never learned: teaching the model its own test would make it blind to exactly these.
+one bad result means little. where strangers guess passwords all day, the model has blind spells and
+comes out of them by itself. one that is being taught attacks does not. so the last 20 results count
+together. ARCHITECTURE.md has the numbers. what is done about it is up to secondary/poison_detector.py.
 """
 
 from __future__ import annotations
 
-import json
 import os
-from datetime import datetime, timezone
+import re
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 
+from storage import mention_pickles, read_json, write_json
 
-# ---------------------------------------------------------------------------
-# canary event set - fixed synthetic known-bad events
-# ---------------------------------------------------------------------------
+from .realtime_scorer import RealtimeScorer
+
+HEALTHY = 0.50          # average score of the known attacks after one training
+BLIND = 0.40            # and after the last 20. on untouched logs it was never under 0.44
+KEEP_TESTS = 20
+GROWN = 1_000           # events, before that the result swings from 0.4 to 0.8 whatever it is fed
+SNAPSHOT_EVERY = timedelta(days=7)
+KEEP_SNAPSHOTS = 4
+SNAPSHOT = re.compile(r"snapshot_\d{8}_\d{6}\.json")
+KEEP_DAYS = 60
 
 CANARY_EVENTS: list[dict] = [
     # mimikatz / credential dump
@@ -150,286 +135,163 @@ CANARY_EVENTS: list[dict] = [
      "ParentProcessName": "C:\\\\Windows\\\\System32\\\\cmd.exe"},
 ]
 
-# minimum acceptable mean canary score - below this = potential poisoning
-CANARY_HEALTHY_THRESHOLD   = 0.50
-CANARY_WARNING_THRESHOLD   = 0.38
-CANARY_CRITICAL_THRESHOLD  = 0.25
-
-
-# ---------------------------------------------------------------------------
-# `ModelHealth`
-# ---------------------------------------------------------------------------
 
 class ModelHealth:
-    """
-    health monitor and control interface for the primary `RealtimeScorer`.
+    def __init__(self, scorer: RealtimeScorer, folder: str | Path = "./primary_health"):
+        self.folder = Path(folder)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self._live = self.folder / "live_model.json"
+        self.when_blind: Callable[[], object] = lambda: None
+        self._use(scorer)
+        self._load()
 
-    wraps the scorer and:
-      - records daily canary scores and score distributions
-      - saves weekly snapshots (clean checkpoints)
-      - implements freeze() and rollback() for the secondary to call
+    def _use(self, scorer: RealtimeScorer) -> None:
+        """the history starts again with another model: it says nothing about this one."""
+        self.scorer = scorer
+        scorer.after_training = self._after_training
+        self.tests: list[float] = []            # average score of the known attacks after each of the last trainings
+        self.canary_days: list[dict] = []       # the same per day, oldest first
+        self.score_days: list[dict] = []        # and how the events of the day were scored
 
-    parameters
-    ----------
-    scorer       : `RealtimeScorer` instance to monitor
-    health_dir   : directory where snapshots and ledger are stored
-    """
-
-    def __init__(
-        self,
-        scorer,
-        health_dir: str = "./primary_health",
-    ):
-        self.scorer     = scorer
-        self.health_dir = Path(health_dir)
-        self.health_dir.mkdir(parents=True, exist_ok=True)
-
-        # found again after a restart, otherwise a rollback would have nothing to go back to
-        self._snapshots: list  = [       # list of (timestamp, path) tuples, oldest first
-            (p.stem.split("_", 2)[2], str(p))
-            for p in sorted(self.health_dir.glob("snapshot_*_*.pkl"),
-                            key=lambda p: p.stem.split("_", 2)[2])
-        ]
-        self._canary_ledger_path = self.health_dir / "canary_ledger.json"
-        self._score_ledger_path  = self.health_dir / "score_ledger.json"
-        self._canary_ledger: list[dict]  = self._load_json(self._canary_ledger_path)
-        self._score_ledger:  list[dict]  = self._load_json(self._score_ledger_path)
-
-    # ------------------------------------------------------------------
-    # daily operations (called by the primary's batch runner)
-    # ------------------------------------------------------------------
-
-    def daily_check(self) -> dict:
-        """
-        run a daily health check:
-          1. score all canary events → record results
-          2. compute today's score distribution metrics
-          3. save to ledger
-          4. take a weekly snapshot on sundays
-
-        returns a health report dict.
-        """
-        today = datetime.now(timezone.utc).date().isoformat()
-        print(f"\n[ModelHealth] Daily check - {today}")
-
-        # 1. score canary events
-        canary_scores = self._score_canaries()
-        mean_canary   = float(np.mean(canary_scores))
-        min_canary    = float(np.min(canary_scores))
-
-        # an untrained model cannot recognize anything yet, which is not a sign of tampering
-        status = self._assess_canary_health(mean_canary) if self.scorer.ready else "LEARNING"
-
-        # 2. record
-        entry = {
-            "date":             today,
-            "status":           status,
-            "mean_canary_score": round(mean_canary, 4),
-            "min_canary_score":  round(min_canary, 4),
-            "canary_scores":    [round(s, 4) for s in canary_scores],
-            "events_in_buffer": len(self.scorer._buffer),
-            "total_events":     self.scorer._event_count,
-            "if_fitted":        self.scorer._if_fitted,
-            "frozen":           self.is_frozen,
-        }
-        if self.scorer.ready:
-            # one entry per day: the weekly audit fits a trend over days
-            self._canary_ledger = [e for e in self._canary_ledger if e.get("date") != today]
-            self._canary_ledger.append(entry)
-        self._save_json(self._canary_ledger_path, self._canary_ledger)
-
-        # 3. weekly snapshot on sunday (weekday 6)
-        if datetime.now(timezone.utc).weekday() == 6:
-            self.take_snapshot(label="weekly")
-
-        # 4. health assessment
-        # assessed before saving, so the ledger keeps the status too
-
-        print(f"  Canary mean: {mean_canary:.3f}  min: {min_canary:.3f}  [{status}]")
-        print(f"  Buffer size: {len(self.scorer._buffer)}  "
-              f"Events seen: {self.scorer._event_count:,}")
-
-        return entry
-
-    def record_score_distribution(self, scores: list[float], date: str | None = None) -> None:
-        """
-        record today's anomaly score distribution for secondary inspection.
-        called by the batch runner after each daily run.
-        """
-        if not scores:
-            return
-        arr   = np.array(scores)
-        today = date or datetime.now(timezone.utc).date().isoformat()
-
-        entry = {
-            "date":  today,
-            "n":     len(scores),
-            "mean":  round(float(arr.mean()), 4),
-            "std":   round(float(arr.std()),  4),
-            "p25":   round(float(np.percentile(arr, 25)), 4),
-            "p50":   round(float(np.percentile(arr, 50)), 4),
-            "p75":   round(float(np.percentile(arr, 75)), 4),
-            "p95":   round(float(np.percentile(arr, 95)), 4),
-            # 10-bin histogram for distribution shape comparison
-            "hist":  np.histogram(arr, bins=10, range=(0, 1))[0].tolist(),
-        }
-        self._score_ledger.append(entry)
-        self._save_json(self._score_ledger_path, self._score_ledger)
-
-    # ------------------------------------------------------------------
-    # snapshot management
-    # ------------------------------------------------------------------
-
-    def take_snapshot(self, label: str = "manual") -> str:
-        """
-        save a pickled copy of the current scorer as a clean checkpoint.
-        returns the snapshot path.
-        """
-        ts   = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        path = self.health_dir / f"snapshot_{label}_{ts}.pkl"
-        self.scorer.save(str(path))
-        self._snapshots.append((ts, str(path)))
-        # keep only last 4 snapshots to save disk
-        while len(self._snapshots) > 4:
-            old_ts, old_path = self._snapshots.pop(0)
-            try:
-                os.remove(old_path)
-            except FileNotFoundError:
-                pass
-        print(f"  [ModelHealth] Snapshot saved → {path.name}")
-        return str(path)
-
-    def rollback(self, snapshot_index: int = -1) -> bool:
-        """
-        restore the scorer to a previous clean snapshot.
-
-        parameters
-        ----------
-        snapshot_index : -1 = most recent, -2 = one before, etc.
-
-        returns true on success.
-        """
-        from .realtime_scorer import RealtimeScorer
-
-        if not self._snapshots:
-            print("[ModelHealth] ROLLBACK FAILED: no snapshots available.")
-            return False
-
-        # asking for the one before last is fine when there is only one
-        ts, path = self._snapshots[max(snapshot_index, -len(self._snapshots))]
-        if not os.path.exists(path):
-            print(f"[ModelHealth] ROLLBACK FAILED: snapshot not found at {path}")
-            return False
-
+    def _load(self) -> None:
         try:
-            restored = RealtimeScorer.load(path)
-            # copy state back onto the live scorer. a freeze outlives the rollback: whoever fed the
-            # model bad events may still be at it
-            frozen, reason = self.scorer._frozen, self.scorer._freeze_reason
-            self.scorer.__dict__.update(restored.__dict__)
-            self.scorer._frozen, self.scorer._freeze_reason = frozen, reason
-            print(f"[ModelHealth] ✓ ROLLBACK to {path} - scorer restored to {ts}")
-            return True
-        except Exception as e:
-            print(f"[ModelHealth] ROLLBACK ERROR: {e}")
-            return False
+            saved = read_json(self._live)
+            if saved is None:
+                mention_pickles(self.folder)
+                return
+            self._use(RealtimeScorer.from_state(saved["model"]))
+            self.tests = saved.get("tests", [])
+            self.canary_days, self.score_days = saved["canary_days"], saved["score_days"]
+        except (ValueError, KeyError, TypeError, AttributeError) as problem:
+            aside = self._live.with_suffix(".unusable")
+            os.replace(self._live, aside)
+            print(f"the saved model cannot be used, it is now called {aside}. the model learns again. "
+                  f"what is wrong with it: {problem!r}")
+
+    def save(self) -> None:
+        write_json(self._live, {
+            "model": self.scorer.state(), "tests": self.tests,
+            "canary_days": self.canary_days, "score_days": self.score_days,
+        })
 
     # ------------------------------------------------------------------
-    # freeze / unfreeze controls
+    # testing
     # ------------------------------------------------------------------
 
-    def freeze(self, reason: str = "Secondary model detected poisoning") -> None:
-        """
-        freeze the primary model's online learning.
-        scoring continues normally, but the if buffer stops updating
-        and the sgd-ocsvm stops partial_fit calls.
-        """
-        # kept on the scorer, which is saved to disk, so a restart does not lift the freeze
-        self.scorer._frozen = True
-        self.scorer._freeze_reason = reason
-        print(f"\n  [ModelHealth] 🔒 PRIMARY MODEL FROZEN")
-        print(f"  Reason: {reason}")
-        print(f"  Scoring continues - learning suspended.")
+    @property
+    def grown(self) -> bool:
+        """whether there is a result to go by. those of its first steps are not kept."""
+        return bool(self.tests)
 
-    def unfreeze(self) -> None:
-        """resume online learning after investigation/rollback."""
-        self.scorer._frozen = False
-        self.scorer._freeze_reason = ""
-        print(f"  [ModelHealth] 🔓 PRIMARY MODEL UNFROZEN - learning resumed.")
+    @property
+    def blind(self) -> bool:
+        return len(self.tests) == KEEP_TESTS and float(np.mean(self.tests)) < BLIND
+
+    def known_attacks(self) -> float:
+        """how it scores them right now, on average."""
+        results = self.scorer.score_many(CANARY_EVENTS, [False] * len(CANARY_EVENTS))
+        return float(np.mean([r["anomaly_score"] for r in results]))
+
+    def _test(self) -> None:
+        average = self.known_attacks()
+        if self.scorer.events_learned < GROWN:
+            status = "HEALTHY" if average >= HEALTHY else "LEARNING"
+            self.canary_days = [{"date": _today(), "status": status, "mean_canary_score": round(average, 4), "tests": 0}]
+            return
+        self.tests = [*self.tests, round(average, 4)][-KEEP_TESTS:]
+        days = [d for d in self.canary_days if d["tests"]]
+        today = days.pop() if days and days[-1]["date"] == _today() else {"mean_canary_score": 0.0, "tests": 0}
+        count = today["tests"] + 1
+        mean = today["mean_canary_score"] + (average - today["mean_canary_score"]) / count
+        status = "CRITICAL" if self.blind else "HEALTHY" if mean >= HEALTHY else "WARNING"
+        self.canary_days = days[1 - KEEP_DAYS:] + [
+            {"date": _today(), "status": status, "mean_canary_score": round(mean, 4), "tests": count}
+        ]
+
+    def _after_training(self) -> None:
+        self._test()
+        if self.blind:
+            self.when_blind()
+        elif self.grown and self.tests[-1] >= HEALTHY:
+            newest = self.snapshots()[-1:]
+            if not newest or _taken_at(newest[0]) < datetime.now(timezone.utc) - SNAPSHOT_EVERY:
+                self.take_snapshot()
+
+    def record_scores(self, scores: list[float], date: str | None = None) -> None:
+        """adds to the picture of the day: how many events scored under 0.1, under 0.2 and so on."""
+        if not scores or not self.grown:
+            return
+        date = date or _today()
+        counts = np.histogram(scores, bins=10, range=(0, 1))[0].tolist()
+        if self.score_days and self.score_days[-1]["date"] == date:
+            counts = [a + b for a, b in zip(self.score_days.pop()["hist"], counts)]
+        self.score_days = self.score_days[1 - KEEP_DAYS:] + [{"date": date, "hist": counts}]
+
+    # ------------------------------------------------------------------
+    # stopping and going back
+    # ------------------------------------------------------------------
 
     @property
     def is_frozen(self) -> bool:
-        return self.scorer._frozen
+        return bool(self.scorer.frozen_because)
 
-    # ------------------------------------------------------------------
-    # state exposure for secondary model
-    # ------------------------------------------------------------------
+    def freeze(self, reason: str) -> None:
+        """events are still judged, but not learned. part of what is saved, so a restart does not lift it."""
+        self.scorer.frozen_because = reason
+        print(f"the model stops learning: {reason}")
 
-    def get_buffer_snapshot(self) -> np.ndarray:
+    def unfreeze(self) -> None:
+        self.scorer.frozen_because = ""
+        print("the model learns again")
+
+    def snapshots(self) -> list[Path]:
+        """copies of the model from when it was healthy, oldest first."""
+        return sorted(p for p in self.folder.glob("snapshot_*.json") if SNAPSHOT.fullmatch(p.name))
+
+    def take_snapshot(self) -> None:
+        self.scorer.save(self.folder / f"snapshot_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.json")
+        for old in self.snapshots()[:-KEEP_SNAPSHOTS]:
+            old.unlink()
+
+    def rollback(self) -> str | None:
         """
-        return a copy of the primary's training buffer as a numpy array.
-        the secondary uses this to audit what the primary is learning.
+        puts an older copy in the place of the model and returns its name. not the newest one when
+        there are more: the trouble may have started before it was taken.
         """
-        if not self.scorer._buffer:
-            return np.empty((0, 29))
-        return np.array(list(self.scorer._buffer))
-
-    def get_canary_ledger(self, last_n_days: int = 30) -> list[dict]:
-        return self._canary_ledger[-last_n_days:]
-
-    def get_score_ledger(self, last_n_days: int = 30) -> list[dict]:
-        return self._score_ledger[-last_n_days:]
-
-    def get_seen_entities(self) -> dict:
-        return {
-            "users":  list(self.scorer._seen_users),
-            "hosts":  list(self.scorer._seen_hosts),
-            "edges":  list(self.scorer._seen_edges),
-        }
-
-    def status_report(self) -> dict:
-        canary = self._canary_ledger[-1] if self._canary_ledger else {}
-        return {
-            "frozen":           self.is_frozen,
-            "freeze_reason":    self.scorer._freeze_reason,
-            "snapshots":        len(self._snapshots),
-            "latest_snapshot":  self._snapshots[-1][0] if self._snapshots else None,
-            "canary_days":      len(self._canary_ledger),
-            "latest_canary":    canary.get("mean_canary_score"),
-            "latest_status":    canary.get("status") if self.scorer.ready else "LEARNING",
-            "ready":            self.scorer.ready,
-            "buffer_size":      len(self.scorer._buffer),
-            "events_processed": self.scorer._event_count,
-        }
-
-    # ------------------------------------------------------------------
-    # helpers
-    # ------------------------------------------------------------------
-
-    def _score_canaries(self) -> list[float]:
-        """score all canary events without changing the model."""
-        return [self.scorer.score_event(event, learn=False)["anomaly_score"] for event in CANARY_EVENTS]
-
-    def _assess_canary_health(self, mean_score: float) -> str:
-        if mean_score >= CANARY_HEALTHY_THRESHOLD:
-            return "HEALTHY"
-        if mean_score >= CANARY_WARNING_THRESHOLD:
-            return "WARNING"
-        if mean_score >= CANARY_CRITICAL_THRESHOLD:
-            return "CRITICAL"
-        return "COMPROMISED"
-
-    @staticmethod
-    def _load_json(path: Path) -> list:
-        if path.exists():
+        for path in reversed(self.snapshots()[:-1] or self.snapshots()):
             try:
-                with open(path) as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return []
+                older = RealtimeScorer.load(path)
+            except ValueError as problem:
+                print(f"{path} cannot be used: {problem}")
+                continue
+            # whoever fed the model bad events may still be at it
+            older.frozen_because = self.scorer.frozen_because
+            self._use(older)
+            self._test()
+            print(f"the model is back to {path.name}")
+            return path.name
+        return None
 
-    @staticmethod
-    def _save_json(path: Path, data: list) -> None:
-        with open(path, "w") as f:
-            json.dump(data, f, indent=2)
+    def status(self) -> dict:
+        latest = self.canary_days[-1] if self.canary_days and self.scorer.ready else {}
+        snapshots = self.snapshots()
+        return {
+            "frozen": self.is_frozen,
+            "freeze_reason": self.scorer.frozen_because,
+            "snapshots": len(snapshots),
+            "latest_snapshot": _taken_at(snapshots[-1]).isoformat() if snapshots else None,
+            "canary_days": len(self.canary_days),
+            "latest_canary": latest.get("mean_canary_score"),
+            "latest_status": latest.get("status", "LEARNING"),
+            "ready": self.scorer.ready,
+            "buffer_size": self.scorer.remembered,
+            "events_processed": self.scorer.events_learned,
+        }
+
+
+def _today() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def _taken_at(snapshot: Path) -> datetime:
+    return datetime.strptime(snapshot.stem, "snapshot_%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc)

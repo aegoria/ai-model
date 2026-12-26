@@ -1,3 +1,4 @@
+import copy
 import json
 import random
 import sys
@@ -41,17 +42,15 @@ def normal_events(count: int, seed: int = 1) -> list[dict]:
 
 
 @pytest.fixture(scope="session")
-def _trained() -> bytes:
-    import pickle
+def _trained() -> RealtimeScorer:
     scorer = RealtimeScorer()
     scorer.score_many(normal_events(1200))
-    return pickle.dumps(scorer)
+    return scorer
 
 
 @pytest.fixture
 def scorer(_trained) -> RealtimeScorer:
-    import pickle
-    return pickle.loads(_trained)
+    return copy.deepcopy(_trained)
 
 
 @pytest.fixture
